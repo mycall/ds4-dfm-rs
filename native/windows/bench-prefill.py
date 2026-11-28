@@ -118,8 +118,45 @@ def process_reads(proc):
     return counters[3]
 
 
+def cache_pair(args, prompts, proc):
+    """Replay one long history and four fixed answers, with I/O boundaries per phase."""
+    turns = [
+        ("", "Start with the full request. Separate prompt processing from token generation, then measure the fraction of time and bytes attributable to each phase before selecting an optimization."),
+        ("Which measurements should we keep for the comparison?", "Record the prompt length, the number of cached tokens, the process read counter and peak device memory. Repeat both configurations in reverse order with a fresh server."),
+        ("Why can a wider batch reduce reads?", "Many tokens in one batch use the same experts. Loading their weights once can serve several tokens before the next batch needs those weights again."),
+        ("What changes during a long answer?", "Each new token depends on the preceding one. Keeping more expert weights resident can reduce repeated reads, so the best allocation depends on how much generation follows the prompt."),
+    ]
+    history = prompts[0] + prompts[1]
+    exe = args.bin / "ds4.exe"
+    phases = []
+    for turn, (question, answer) in enumerate(turns):
+        suffix = encode(exe, args.model, "\nUser: " + question + "\nAssistant:") if turn else []
+        targets = encode(exe, args.model, " " + answer)
+        cached = len(history) if turn else 0
+        history.extend(suffix)
+        before = process_reads(proc)
+        result = complete(args.port, history, 1, 0)
+        prefill_bytes = process_reads(proc) - before
+        timing = result["timings"]
+        assert (timing["cache_n"], timing["prompt_n"]) == (cached, len(history) - cached), timing
+        steps = []
+        for token in targets:
+            history.append(token)
+            before = process_reads(proc)
+            step = complete(args.port, history, 1, 0)
+            read_bytes = process_reads(proc) - before
+            ti = step["timings"]
+            assert (ti["cache_n"], ti["prompt_n"]) == (len(history) - 1, 1), ti
+            steps.append(dict(token=token, top=step["ids"][0], read_bytes=read_bytes, seconds=step["elapsed"]))
+        phases.append(dict(turn=turn, cached=cached, prompt_n=timing["prompt_n"],
+                           prefill_bytes=prefill_bytes, prefill_s=result["elapsed"], steps=steps))
+    return {"turns": phases, "history_sha256": hashlib.sha256(json.dumps(history).encode()).hexdigest()}
+
+
 def workloads(args, prompts, short, proc):
     port = args.port
+    if args.case == "cache-pair":
+        return cache_pair(args, prompts, proc)
     if args.case == "quality":
         return {"quality": score_frontier(args, prompts[0] + prompts[1])}
     if args.case == "long":
@@ -195,7 +232,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--case", choices=("mixed", "four", "long", "quality"), default="mixed")
+    parser.add_argument("--case", choices=("mixed", "four", "long", "quality", "cache-pair"), default="mixed")
     parser.add_argument("--cached-peer", action="store_true", help="give the late request an 8K cached history")
     parser.add_argument("--admission-trace", action="store_true", help="save per-slot row admission counts")
     parser.add_argument("--bin", type=Path, default=ROOT / "target/n1x")

@@ -28,6 +28,8 @@ On one cold 16,384-token prompt with four slots configured, process reads fell f
 
 Doubling width from 8K to 16K at the smaller slot context saved 38% of process read bytes. The fourfold jump from 4K to 16K roughly doubled prefill throughput in these runs. At the larger context, 8K left under 6 GiB of sampled dedicated memory free. A different expert-cache size, drafter or competing GPU allocation changes that margin. At 32,768 tokens per slot, the reported decode phase for the 12-token continuations ranged from 2.30 to 2.80 seconds across widths. This short sample leaves long-generation performance open.
 
+The [matched width and expert-cache comparison](cache-pair.md) trades prefill scratch for a larger cache at the same measured GPU footprint and breaks down reads across a four-turn replay.
+
 ## Output checks
 
 On the same 16,384-token history, each width scored eight teacher-forced continuation tokens. The table compares each arm with 2,048 rows. KL uses the complete next-token distribution at the first position, normalized over 129,280 tokens. The NLL column averages the eight reference-token losses. The 1,024-row control gives a same-host reference for sensitivity to chunking.
