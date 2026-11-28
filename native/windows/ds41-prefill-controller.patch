@@ -1,0 +1,76 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1093,6 +1093,34 @@
+     // use server_context methods instead
+
+     common_params params_base;
++    n1x_prefill_controller prefill_controller = n1x_prefill_init();
++
++    int32_t prompt_share(int32_t cap, int32_t n_decoding) {
++        if (prefill_controller.target_ms <= 0 || spec) {
++            return cap;
++        }
++        int32_t active = 0, shortest = INT32_MAX;
++        for (const auto & slot : slots) {
++            if (!slot.is_processing()) {
++                continue;
++            }
++            const auto & task = *slot.task;
++            if (task.type != SERVER_TASK_TYPE_COMPLETION || task.is_child() || task.n_tokens_shared ||
++                task.tokens.has_mtmd || !slot.lora.empty() || !slot.can_split()) {
++                return cap;
++            }
++            ++active;
++            if (slot.state == SLOT_STATE_STARTED) {
++                // Until normal prefix validation runs, only estimate the work. A miss
++                // gets one short turn, then uses its actual remaining prompt length.
++                const int32_t reusable = task.params.cache_prompt && !task.is_stateless() ? slot.prompt.n_tokens() : 0;
++                shortest = std::min(shortest, std::max(1, task.n_tokens() - reusable));
++            } else if (slot.state == SLOT_STATE_PROCESSING_PROMPT) {
++                shortest = std::min(shortest, task.n_tokens() - slot.prompt.n_tokens());
++            }
++        }
++        return n1x_prefill_share(&prefill_controller, cap, active, shortest, n_decoding);
++    }
+
+     // note: keep these alive - they determine the lifetime of the model, context, etc.
+     common_init_result_ptr llama_init;
+@@ -3956,6 +3984,7 @@
+         auto & alora_scale       = batch.alora_scale;
+         auto & alora_disabled_id = batch.alora_disabled_id;
+
++        const int32_t slice = prompt_share(n_batch, generating.size());
+         // next, batch any pending prompts without exceeding n_batch
+         if (params_base.cont_batching || batch.size() == 0) {
+             bool add_ok = true; // false means the batch is full, skip remaining slots
+@@ -4420,7 +4449,8 @@
+                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+
+                     // add prompt tokens for processing in the current batch
+-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
++                    const int32_t end = slice < n_batch ? batch.size() + std::min(slice, n_batch - batch.size()) : n_batch;
++                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < end) {
+                         // get next token to process
+                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
+                         if (cur_tok == LLAMA_TOKEN_NULL) {
+@@ -4496,6 +4526,8 @@
+                     // the number of tokens added to the batch for the current slot
+                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
+
++                    SLT_DBG(slot, "N1X prefill admitted %d rows, slot position %d, slice %d\n",
++                            n_tokens_cur, slot.prompt.n_tokens(), slice);
+                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
+
+                     const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
+@@ -5072,6 +5104,10 @@
+         if (n_prompt_queued == 0) {
+             return;
+         }
+-        metrics.add_prompt(n_prompt_queued, ggml_time_us() - t_prompt_start);
++        const int64_t elapsed = ggml_time_us() - t_prompt_start;
++        if (prefill_controller.target_ms > 0 && elapsed > 0) {
++            n1x_prefill_observe(&prefill_controller, n_prompt_queued, elapsed);
++        }
++        metrics.add_prompt(n_prompt_queued, elapsed);
+         n_prompt_queued = 0;
+     }

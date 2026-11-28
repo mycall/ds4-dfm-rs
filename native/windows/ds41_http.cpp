@@ -43,17 +43,34 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
+    const bool cuda = std::string(argv[2]) == "cuda";
+    int batch_rows = cuda ? 2048 : 1024;
+    if (const char *rows = std::getenv("DS4_N1X_PREFILL_ROWS")) {
+        if (!cuda || !positive_int(rows, batch_rows) ||
+            (batch_rows != 1024 && batch_rows != 2048 && batch_rows != 4096 && batch_rows != 8192 && batch_rows != 16384)) {
+            fprintf(stderr, "DS4_N1X_PREFILL_ROWS requires CUDA and 1024, 2048, 4096, 8192 or 16384 rows\n");
+            return 2;
+        }
+    }
+    if (const char *target = std::getenv("DS4_N1X_PREFILL_TARGET_MS")) {
+        int ms;
+        if (!cuda || !positive_int(target, ms)) {
+            fprintf(stderr, "DS4_N1X_PREFILL_TARGET_MS requires CUDA and a positive millisecond budget\n");
+            return 2;
+        }
+    }
     n1x_working_set working_set;
     if (!working_set.apply()) return 1;
     // Tool calls belong to the HTTP client even when the operator also uses
     // a separate llama-server with its own tools or MCP configuration.
     for (const char *setting : {"LLAMA_ARG_TOOLS", "LLAMA_ARG_MCP_SERVERS_CONFIG", "LLAMA_ARG_MCP_SERVERS_JSON"})
         _putenv_s(setting, "");
-    const bool cuda = std::string(argv[2]) == "cuda";
     // The long-context prefill graph reserves scratch for every sequence.
     // Keep its row budget bounded as aggregate context grows beyond 1M.
     const int total_ctx = context * slots;
-    const int ubatch_limit = cuda ? 2048 : 512;
+    // A 16K graph at 1M aggregate context exceeded the N1X device budget.
+    // Bound its rows x context to the tested 8K-at-1M envelope.
+    const int ubatch_limit = cuda ? std::min<int>(batch_rows, total_ctx > (1 << 19) ? 8192 : 16384) : 512;
     const int ubatch = std::min<int64_t>(ubatch_limit,
             std::max<int64_t>(slots, (int64_t(ubatch_limit) << 20) / total_ctx));
     // Wider CUDA batches let more prompt tokens share each expert-weight upload.
@@ -61,12 +78,16 @@ int main(int argc, char **argv) {
         argv[0], "-m", argv[1], "--host", "127.0.0.1", "--port", argv[4],
         "--alias", "DeepSeek-V4.1-Flash-1017-unsloth-UD-IQ2_XXS",
         "-c", std::to_string(total_ctx), "-np", std::to_string(slots), "--no-kv-unified",
-        "-t", "12", "-b", cuda ? "2048" : "1024", "-ub", std::to_string(ubatch),
+        "-t", "12", "-b", std::to_string(cuda ? ubatch_limit : batch_rows), "-ub", std::to_string(ubatch),
         "--fit", "off", "--no-host", "--no-repack", "--load-mode", "mmap", "--lazy-mode", "on",
         "--cache-prompt", "--no-cache-idle-slots", "--ctx-checkpoints", "4", "--checkpoint-min-step", "512",
         "--jinja", "--reasoning", "off", "--no-warmup", "--offline", "--no-ui",
         "--cors-origins", "localhost", "--timeout", "3600",
     };
+    if (cuda) {
+        fprintf(stderr, "ds41: requested prefill cap %d, logical batch %d, microbatch %d rows\n",
+                batch_rows, ubatch_limit, ubatch);
+    }
     if (!GetEnvironmentVariableA("LLAMA_ARG_CACHE_RAM", nullptr, 0)) {
         options.insert(options.end(), {"--cache-ram", "0"});
     }

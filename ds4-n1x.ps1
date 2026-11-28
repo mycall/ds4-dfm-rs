@@ -41,6 +41,8 @@ switch ($Action) {
 
 Start, run and test accept -Backend cuda|cpu and -Model <first-shard.gguf>.
 Start accepts -MaxSeqs and -Context (tokens per slot).
+CUDA start reads DS4_N1X_PREFILL_ROWS (default 2048). Set DS4_N1X_PREFILL_TARGET_MS
+to enable live slicing for competing text requests. The startup cap sets scratch size.
 Run also accepts -MaxTokens (default 64) and -Context (default 512).
 '@
         return

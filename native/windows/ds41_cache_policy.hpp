@@ -4,8 +4,12 @@
 
 enum class n1x_snapshot_class : uint8_t { recent, frequent };
 struct n1x_snapshot_history;
+struct n1x_prefill_controller { int32_t target_ms; uint32_t short_turns; double rows_per_ms; };
 struct n1x_loop_window { int32_t first, count; };
 extern "C" {
+n1x_prefill_controller n1x_prefill_init();
+void n1x_prefill_observe(n1x_prefill_controller *, uint64_t rows, uint64_t us);
+int32_t n1x_prefill_share(n1x_prefill_controller *, int32_t cap, int32_t active, int32_t shortest, int32_t n_decoding);
 n1x_loop_window n1x_loop_range(int32_t layers);
 int32_t n1x_loop_extra_layers(int32_t width, int32_t room);
 int32_t n1x_seed_quota(size_t layer, int32_t slots, size_t layers, size_t stride);

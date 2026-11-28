@@ -1,0 +1,264 @@
+"""Compare N1X prefill policies on pinned text. Run one fresh server per invocation."""
+import argparse
+import array
+from concurrent.futures import ThreadPoolExecutor
+import ctypes
+import gzip
+import hashlib
+import http.client
+import json
+import math
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import threading
+import time
+import urllib.request
+
+ROOT = Path(__file__).resolve().parents[2]
+MODEL_ID = "DeepSeek-V4.1-Flash-1017-unsloth-UD-IQ2_XXS"
+
+
+def encode(exe, model, text):
+    out = subprocess.check_output([exe, "-m", model, "--tokenize", "deepseek4",
+                                   "encode", text.encode().hex()], encoding="utf-8").split()
+    assert out[0] == "TOKENS"
+    return list(map(int, out[1:]))
+
+
+def prepare(exe, model):
+    manifest = json.loads((ROOT / "docs/benchmarks/n1x-four-prefills/inputs.json").read_text())
+    prompts = []
+    for name, record in manifest.items():
+        tokens = []
+        for path in record["files"]:
+            text = subprocess.check_output(["git", "show", "ce9b51fd:" + path], cwd=ROOT).decode()
+            for i in range(0, len(text), 8000):
+                tokens.extend(encode(exe, model, text[i:i + 8000]))
+                if len(tokens) >= record["n"]:
+                    break
+            if len(tokens) >= record["n"]:
+                break
+        tokens = tokens[:record["n"]]
+        assert hashlib.sha256(json.dumps(tokens).encode()).hexdigest() == record["sha256"], name
+        prompts.append(tokens)
+    return prompts
+
+
+def complete(port, tokens, count, slot):
+    body = json.dumps(dict(model=MODEL_ID, prompt=tokens, max_tokens=count, id_slot=slot,
+                           temperature=0, seed=42, ignore_eos=True, cache_prompt=True,
+                           logprobs=1, stream=True)).encode()
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1800)
+    try:
+        start = time.perf_counter()
+        conn.request("POST", "/v1/completions", body, {"Content-Type": "application/json"})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise RuntimeError(response.read()[:1000])
+        first = None
+        output, ids, scores, timings = [], [], [], {}
+        for line in response:
+            if not line.startswith(b"data:") or line[5:].strip() == b"[DONE]":
+                continue
+            event = json.loads(line[5:])
+            if "error" in event:
+                raise RuntimeError(event["error"])
+            timings = event.get("timings") or timings
+            for choice in event.get("choices", []):
+                if choice["text"] and first is None:
+                    first = time.perf_counter()
+                output.append(choice["text"])
+                probs = choice.get("logprobs") or {}
+                ids.extend(t["id"] for t in probs.get("content", []))
+                scores.extend(t["logprob"] for t in probs.get("content", []))
+        assert first is not None and timings["predicted_n"] == count and len(ids) == count
+        return dict(start=start, elapsed=time.perf_counter()-start, ttft=first-start,
+                    output="".join(output), ids=ids, logprobs=scores, timings=timings)
+    finally:
+        conn.close()
+
+
+def score_frontier(args, prefix):
+    # The next eight tokens in the pinned optimization-playbook excerpt.
+    targets = [1918, 554, 10681, 1234, 93084, 29, 1014, 270]
+    vocab = 129280
+    rows = []
+    for i, target in enumerate(targets):
+        body = dict(model=MODEL_ID, prompt=prefix + targets[:i], max_tokens=1,
+                    id_slot=0, temperature=0, cache_prompt=True, logprobs=vocab)
+        req = urllib.request.Request(f"http://127.0.0.1:{args.port}/v1/completions",
+                                     json.dumps(body).encode(), {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=1800) as response:
+            answer = json.load(response)
+        token = answer["choices"][0]["logprobs"]["content"][0]
+        scores = array.array("f", [float("nan")]) * vocab
+        for entry in token["top_logprobs"]:
+            scores[entry["id"]] = entry["logprob"]
+        assert all(math.isfinite(x) for x in scores)
+        ti = answer["timings"]
+        if i == 0:
+            assert ti["cache_n"] == 0 and ti["prompt_n"] == len(prefix)
+        else:
+            assert ti["cache_n"] >= len(prefix) - 8
+        if i == 0:
+            with gzip.open(args.out / "frontier.f32.gz", "wb") as f:
+                f.write(scores.tobytes())
+        rows.append(dict(target=target, top=token["id"], nll=-scores[target],
+                         cache=ti["cache_n"], prefill=ti["prompt_n"]))
+    return rows
+
+
+def process_reads(proc):
+    counters = (ctypes.c_uint64 * 6)()
+    if not ctypes.windll.kernel32.GetProcessIoCounters(ctypes.c_void_p(int(proc._handle)), counters):
+        raise ctypes.WinError()
+    return counters[3]
+
+
+def workloads(args, prompts, short, proc):
+    port = args.port
+    if args.case == "quality":
+        return {"quality": score_frontier(args, prompts[0] + prompts[1])}
+    if args.case == "long":
+        result = complete(port, prompts[0] + prompts[1], 12, 0)
+        assert result["timings"]["prompt_n"] == 16384 and result["timings"]["cache_n"] == 0
+        return {"long": result}
+    if args.case == "four":
+        ready = threading.Barrier(4)
+        def one(i):
+            ready.wait(timeout=30)
+            time.sleep(0.004 * i)
+            return complete(port, prompts[i][:4096], 8, i)
+        with ThreadPoolExecutor(4) as pool:
+            runs = list(pool.map(one, range(4)))
+        assert all(r["timings"]["cache_n"] == 0 and r["timings"]["prompt_n"] == 4096 for r in runs)
+        return {"four": runs}
+
+    expected_cached = 0
+    if args.cached_peer:
+        peer = complete(port, prompts[2], 1, 1)
+        assert peer["timings"]["cache_n"] == 0
+        short = prompts[2] + short
+        expected_cached = len(prompts[2])
+    prefix = sum(prompts, [])
+    long = prefix + sum(reversed(prompts), [])
+    warm = complete(port, prefix, 1, 0)
+    assert warm["timings"]["prompt_n"] == len(prefix) and warm["timings"]["cache_n"] == 0
+    before = process_reads(proc)
+    with ThreadPoolExecutor(2) as pool:
+        pending = pool.submit(complete, port, long, 4, 0)
+        time.sleep(5)
+        other = complete(port, short, 4, 1)
+        extended = pending.result()
+    read_bytes = process_reads(proc) - before
+    assert extended["start"] < other["start"] < extended["start"] + extended["elapsed"]
+    assert extended["timings"]["cache_n"] >= len(prefix)-8
+    assert abs(other["timings"]["cache_n"] - expected_cached) <= (8 if args.cached_peer else 0)
+    follow = complete(port, long + extended["ids"] + short[-5:], 1, 0)
+    assert follow["timings"]["cache_n"] >= len(long)-8
+    return dict(prefix=warm, long=extended, short=other, follow=follow, mixed_read_bytes=read_bytes)
+
+
+def monitor(proc, stop, path):
+    """Sample device clocks and process I/O on the same timeline as the requests."""
+    with path.open("w") as f:
+        f.write("monotonic_s,process_read_bytes,sm_mhz,gpu_util_percent,gpu_used_mib\n")
+        while not stop.is_set():
+            read_bytes = process_reads(proc)
+            gpu = subprocess.run(["nvidia-smi", "-i", "0",
+                                  "--query-gpu=clocks.sm,utilization.gpu,memory.used",
+                                  "--format=csv,noheader,nounits"], capture_output=True, text=True,
+                                 creationflags=subprocess.CREATE_NO_WINDOW, timeout=10)
+            if gpu.returncode == 0:
+                f.write(f"{time.perf_counter()},{read_bytes},{gpu.stdout.strip()}\n")
+                f.flush()
+            stop.wait(2)
+
+
+def check_mixed_rows(records, results, cached_peer):
+    # Sum by task to catch skipped or double-counted prompt rows across slices.
+    counts = [{}, {}]
+    for slot, task, rows, _, _ in records:
+        counts[slot][task] = counts[slot].get(task, 0) + rows
+    assert list(counts[0].values()) == [
+        results[name]["timings"]["prompt_n"] for name in ("prefix", "long", "follow")
+    ]
+    assert list(counts[1].values()) == ([8192] if cached_peer else []) + [
+        results["short"]["timings"]["prompt_n"]
+    ]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", required=True, type=Path)
+    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--case", choices=("mixed", "four", "long", "quality"), default="mixed")
+    parser.add_argument("--cached-peer", action="store_true", help="give the late request an 8K cached history")
+    parser.add_argument("--admission-trace", action="store_true", help="save per-slot row admission counts")
+    parser.add_argument("--bin", type=Path, default=ROOT / "target/n1x")
+    parser.add_argument("--rows", type=int, default=8192)
+    parser.add_argument("--context", type=int, default=250000)
+    parser.add_argument("--cache-mib", type=int, default=40960)
+    parser.add_argument("--target-ms", type=int, default=0, help="zero uses fixed batches")
+    parser.add_argument("--port", type=int, default=18132)
+    args = parser.parse_args()
+    args.out.mkdir(parents=True, exist_ok=False)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", args.port))
+    exe = args.bin / "ds4.exe"
+    prompts = prepare(exe, args.model)
+    short = encode(exe, args.model, "Paris is the capital of")
+    env = dict(os.environ, DS4_N1X_PREFILL_ROWS=str(args.rows), LLAMA_ARG_MOE_CACHE_MIB=str(args.cache_mib))
+    env.pop("DS4_N1X_PREFILL_TARGET_MS", None)
+    if args.target_ms:
+        env["DS4_N1X_PREFILL_TARGET_MS"] = str(args.target_ms)
+    if args.admission_trace:
+        env["LLAMA_ARG_LOG_VERBOSITY"] = "5"
+    settings = dict(vars(args), model=str(args.model), out=str(args.out), bin=str(args.bin))
+    with (args.out / "server.log").open("wb") as log:
+        proc = subprocess.Popen([args.bin / "ds4-gguf-server.exe", args.model, "cuda",
+                                 str(args.context), str(args.port), "4"], env=env,
+                                stdout=log, stderr=log, creationflags=subprocess.CREATE_NO_WINDOW)
+        stop = threading.Event()
+        sampler = threading.Thread(target=monitor, args=(proc, stop, args.out / "samples.csv"))
+        sampler.start()
+        try:
+            deadline = time.monotonic() + 240
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise RuntimeError(f"Server exited {proc.returncode}. See {log.name}")
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{args.port}/health", timeout=1) as r:
+                        if json.load(r)["status"] == "ok":
+                            break
+                except OSError:
+                    pass
+                time.sleep(0.5)
+            else:
+                raise TimeoutError("Server startup")
+            initial_reads = process_reads(proc)
+            results = workloads(args, prompts, short, proc)
+            results["process_read_bytes"] = process_reads(proc) - initial_reads
+            if args.admission_trace:
+                pattern = r"id\s+(\d+) \| task (\d+) \| N1X prefill admitted (\d+) rows, slot position (\d+), slice (\d+)"
+                records = re.findall(pattern, (args.out / "server.log").read_text(errors="replace"))
+                assert records, "missing admissions in the server log"
+                admissions = [list(map(int, row)) for row in records]
+                results["admissions_slot_task_rows_position_slice"] = admissions
+                if args.case == "mixed":
+                    check_mixed_rows(admissions, results, args.cached_peer)
+            (args.out / "results.json").write_text(json.dumps(dict(settings=settings, **results), indent=2))
+            print(args.case, args.target_ms, {k:round(v["elapsed"], 2) for k,v in results.items() if isinstance(v,dict)}, flush=True)
+        finally:
+            stop.set()
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait()
+            sampler.join()
+
+
+if __name__ == "__main__":
+    main()

@@ -11,6 +11,7 @@ POLICY_PATCH = WINDOWS / "ds41-cache-policies.patch"
 LOOP_PATCH = WINDOWS / "ds41-layer-loop.patch"
 LOOP_CACHE_PATCH = WINDOWS / "ds41-loop-expert-cache.patch"
 LOOP_DEPTH_PATCH = WINDOWS / "ds41-loop-depth.patch"
+PREFILL_PATCH = WINDOWS / "ds41-prefill-controller.patch"
 HEADERS = ("ds41_cache_policy.hpp", "ds41_expert_read.hpp", "ds41_expert_upload.hpp")
 
 
@@ -55,12 +56,14 @@ def check_upgrade(source, test, crlf):
         assert (test / "src" / header).read_bytes() == (WINDOWS / header).read_bytes()
 
     # Upgrade a checkout already running the original layer repeat.
+    git(test, "apply", "--reverse", PREFILL_PATCH)
     git(test, "apply", "--reverse", LOOP_DEPTH_PATCH)
     git(test, "apply", "--reverse", LOOP_CACHE_PATCH)
     update()
     assert snapshot(test) == latest
 
     # Recreate the five-patch checkout produced before header receipts.
+    git(test, "apply", "--reverse", PREFILL_PATCH)
     git(test, "apply", "--reverse", LOOP_DEPTH_PATCH)
     git(test, "apply", "--reverse", LOOP_CACHE_PATCH)
     git(test, "apply", "--reverse", LOOP_PATCH)
