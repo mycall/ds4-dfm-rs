@@ -109,7 +109,7 @@ A separate single-thread IQ2_XXS × Q8_K dot-product test used 2,304 synthetic w
 
 ## Repeated DeepSeek layers and active context
 
-November 26, 2026, native Windows ARM64 N1X server on the 96 GiB device, using the six local DeepSeek-V4.1-Flash-1017 UD-IQ2_XXS shards, no drafter, a 64 GiB GPU expert cache and CPU boost enabled. The launcher allocated four slots of 250,112 tokens each. One slot was active. This checkout was based on `c87b76f5`. The depth and context runs used `llama.dll` SHA-256 `a3da631087364525f6f91a35f29a50b34afcf553009c44a12e90609019413a9c`.
+November 26, 2026, native Windows ARM64 N1X server on the device with a 96 GiB framebuffer, using the six local DeepSeek-V4.1-Flash-1017 UD-IQ2_XXS shards, no drafter, a 64 GiB GPU expert cache and CPU boost enabled. The launcher allocated four slots of 250,112 tokens each. One slot was active. This checkout was based on `c87b76f5`. The depth and context runs used `llama.dll` SHA-256 `a3da631087364525f6f91a35f29a50b34afcf553009c44a12e90609019413a9c`.
 
 With layers 15–18 repeated once, two fresh starts per cache size generated the same 128-token answer. With separate entries for each visit, automatic sizing gave 7.38–7.42 tokens/s and 53.53 GiB of process reads. A 64 GiB cache gave 8.67–8.91 tokens/s and 38.34 GiB of reads. Peak sampled GPU usage rose from about 71 to 88 GiB. On an immediate repeat of a shorter prompt, both cache sizes decoded at about 19 tokens/s.
 

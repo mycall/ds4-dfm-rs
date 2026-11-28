@@ -265,7 +265,7 @@ To compare a loop with a small GGUF containing explicit
 copies of its layers, run `python native/windows/test_layer_loop.py --cuda`
 with ARM64 Python, NumPy, PyYAML and tqdm after the native build.
 
-On the 96 GiB N1X, set the GPU expert cache to 64 GiB to run the same layer
+On the tested N1X, set the GPU expert cache to 64 GiB to run the same layer
 repeat with more experts resident on the GPU.
 
 ```powershell

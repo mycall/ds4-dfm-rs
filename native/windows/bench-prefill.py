@@ -81,9 +81,9 @@ def complete(port, tokens, count, slot):
         conn.close()
 
 
-def score_frontier(args, prefix):
-    # The next eight tokens in the pinned optimization-playbook excerpt.
-    targets = [1918, 554, 10681, 1234, 93084, 29, 1014, 270]
+def score_frontier(args, prefix, targets=None, cached=0):
+    if targets is None:
+        targets = [1918, 554, 10681, 1234, 93084, 29, 1014, 270]
     vocab = 129280
     rows = []
     for i, target in enumerate(targets):
@@ -100,9 +100,9 @@ def score_frontier(args, prefix):
         assert all(math.isfinite(x) for x in scores)
         ti = answer["timings"]
         if i == 0:
-            assert ti["cache_n"] == 0 and ti["prompt_n"] == len(prefix)
+            assert (ti["cache_n"], ti["prompt_n"]) == (cached, len(prefix) - cached), ti
         else:
-            assert ti["cache_n"] >= len(prefix) - 8
+            assert (ti["cache_n"], ti["prompt_n"]) == (len(prefix) + i - 1, 1), ti
         if i == 0:
             with gzip.open(args.out / "frontier.f32.gz", "wb") as f:
                 f.write(scores.tobytes())
@@ -155,6 +155,30 @@ def cache_pair(args, prompts, proc):
 
 def workloads(args, prompts, short, proc):
     port = args.port
+    if args.case == "long-quality":
+        def excerpt(path, count):
+            text = subprocess.check_output(["git", "show", "ce9b51fd:" + path], cwd=ROOT).decode()
+            tokens = []
+            for i in range(0, len(text), 8000):
+                tokens.extend(encode(args.bin / "ds4.exe", args.model, text[i:i+8000]))
+                if len(tokens) >= count:
+                    return tokens[:count]
+            raise ValueError(f"Insufficient tokens in {path}")
+
+        history = sum(prompts, [])
+        tail = excerpt("docs/prefill-decode-optimization-playbook.md", 8192 + 2048 + 128)
+        assert tail[:8192] == prompts[1]
+        history.extend(excerpt("ds4.c", args.history - len(history) - 2048))
+        history.extend(tail[8192:-128])
+        assert len(history) == args.history
+        cached = 0
+        # Bound the duration of each HTTP request on the slowest width.
+        for end in range(32768, len(history), 32768):
+            phase = complete(port, history[:end], 1, 0)["timings"]
+            assert (phase["cache_n"], phase["prompt_n"]) == (cached, end-cached), phase
+            cached = end
+        scores = score_frontier(args, history, tail[-128:], cached)
+        return dict(quality=scores, history_sha256=hashlib.sha256(json.dumps(history).encode()).hexdigest())
     if args.case == "cache-pair":
         return cache_pair(args, prompts, proc)
     if args.case == "quality":
@@ -232,7 +256,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--case", choices=("mixed", "four", "long", "quality", "cache-pair"), default="mixed")
+    parser.add_argument("--case", choices=("mixed", "four", "long", "quality", "cache-pair", "long-quality"), default="mixed")
+    parser.add_argument("--history", type=int, choices=(65536, 131072), default=65536,
+                        help="actual history scored by long-quality")
     parser.add_argument("--cached-peer", action="store_true", help="give the late request an 8K cached history")
     parser.add_argument("--admission-trace", action="store_true", help="save per-slot row admission counts")
     parser.add_argument("--bin", type=Path, default=ROOT / "target/n1x")

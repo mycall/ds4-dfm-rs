@@ -1,6 +1,8 @@
 # N1X prefill width and live scheduling
 
-Windows ARM64 RTX Spark N1X, 96 GiB dedicated GPU memory, driver 621.24, CUDA 13.5.37. The six-shard DeepSeek-V4.1-Flash-1017 Unsloth UD-IQ2_XXS ran with direct expert reads, equal cache seeding and no drafter. The comparison uses the operator's reduced clock settings throughout. Device clocks varied with the work. Each arm started a fresh server with four slots and a 40 GiB expert cache. File and SSD caches followed their normal Windows behavior.
+Windows ARM64 RTX Spark N1X, driver 621.24, CUDA 13.5.37. The six-shard DeepSeek-V4.1-Flash-1017 Unsloth UD-IQ2_XXS ran with direct expert reads, equal cache seeding and no drafter. The comparison uses the operator's reduced clock settings throughout. Device clocks varied with the work. Each arm started a fresh server with four slots and a 40 GiB expert cache. File and SSD caches followed their normal Windows behavior.
+
+At server startup the CUDA backend reported 113,136 MiB (110.48 GiB) total GPU memory. On the same machine, nvidia-smi reported a 98,304 MiB (96 GiB) framebuffer. All sampled GPU peaks in this report use the framebuffer counter. The runs did not sample free CUDA allocation capacity at peak.
 
 The two 2,048-row controls differed by 37.67 seconds with the same inputs, outputs and process read counts. Use seconds to describe these runs. Repeatable differences in bytes, row admissions and cache reuse carry more weight for the design decision.
 
@@ -26,7 +28,7 @@ On one cold 16,384-token prompt with four slots configured, process reads fell f
 | 32,768 | 8,192 | 117.40, 119.10 s | about 58 GiB |
 | 32,768 | 16,384 | 84.46, 85.33 s | about 68 GiB |
 
-Doubling width from 8K to 16K at the smaller slot context saved 38% of process read bytes. The fourfold jump from 4K to 16K roughly doubled prefill throughput in these runs. At the larger context, 8K left under 6 GiB of sampled dedicated memory free. A different expert-cache size, drafter or competing GPU allocation changes that margin. At 32,768 tokens per slot, the reported decode phase for the 12-token continuations ranged from 2.30 to 2.80 seconds across widths. This short sample leaves long-generation performance open.
+Doubling width from 8K to 16K at the smaller slot context saved 38% of process read bytes. The fourfold jump from 4K to 16K roughly doubled prefill throughput in these runs. At the larger context, 8K left under 6 GiB of framebuffer headroom at the sampled peak. A different expert-cache size, drafter or competing GPU allocation changes that margin. At 32,768 tokens per slot, the reported decode phase for the 12-token continuations ranged from 2.30 to 2.80 seconds across widths. This short sample leaves long-generation performance open.
 
 The [matched width and expert-cache comparison](cache-pair.md) trades prefill scratch for a larger cache at the same measured GPU footprint and breaks down reads across a four-turn replay.
 
@@ -43,6 +45,8 @@ On the same 16,384-token history, each width scored eight teacher-forced continu
 | 16,384 | 0.0081447 | 1.45015 | -0.08628 | 8/8 |
 
 All wider widths had lower frontier KL than the 1K control. Mean loss at 8K and 16K moved farther than the absolute control difference, in the direction of higher probability for the reference tokens. The 4K and 8K long-context greedy runs first differed at generated token seven. These eight teacher-forced positions measure a small local sample. Production defaults remain at 2,048 rows with fixed scheduling.
+
+The [long-context output comparison](long-quality.md) extends the teacher-forced test to 128 scored positions at each measured active history.
 
 ## Live controller
 
