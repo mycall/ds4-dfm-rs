@@ -200,7 +200,7 @@ On the N1X CUDA endpoint, `DS4_N1X_PREFILL_ROWS` sets the startup row
 ceiling (default 2048). Wider batches can reduce expert reads and require
 more GPU scratch. `DS4_N1X_PREFILL_TARGET_MS` opts into live prompt slicing
 when another text request can finish or is decoding. Choose the ceiling
-alongside the context and expert-cache budgets. [N1X prefill measurements and settings](docs/benchmarks/n1x-prefill-2026-11-28/README.md)
+alongside the context and expert-cache budgets. [N1X prefill measurements and settings](docs/benchmarks/n1x-prefill-2026-11-28/README.md) and [two-chat and long-answer configurations](docs/benchmarks/n1x-prefill-2026-11-28/concurrent-and-decode.md)
 
 Run `python native/windows/smoke-http.py --switch-chat`
 to check tool-call streaming and prefix reuse across conversations. Use one

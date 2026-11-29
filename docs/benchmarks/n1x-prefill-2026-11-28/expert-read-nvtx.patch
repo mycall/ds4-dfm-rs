@@ -1,0 +1,16 @@
+--- a/native/windows/ds41_expert_upload.hpp
++++ b/native/windows/ds41_expert_upload.hpp
+@@ -6,0 +7 @@
++#include <nvtx3/nvToolsExt.h>
+@@ -34,0 +36 @@
++        nvtxRangePushA("n1x.read.finish");
+@@ -35,0 +38 @@
++        nvtxRangePop();
+@@ -80,0 +84 @@
++                nvtxRangePushA("n1x.copy.wait");
+@@ -81,0 +86 @@
++                nvtxRangePop();
+@@ -87,0 +93 @@
++            nvtxRangePushA("n1x.read.issue");
+@@ -88,0 +95 @@
++            nvtxRangePop();

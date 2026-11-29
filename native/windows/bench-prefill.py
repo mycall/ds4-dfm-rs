@@ -132,6 +132,8 @@ def cache_pair(args, prompts, proc):
     for turn, (question, answer) in enumerate(turns):
         suffix = encode(exe, args.model, "\nUser: " + question + "\nAssistant:") if turn else []
         targets = encode(exe, args.model, " " + answer)
+        if args.case == "long-answers":
+            targets = prompts[(turn + 2) % len(prompts)][256:512]
         cached = len(history) if turn else 0
         history.extend(suffix)
         before = process_reads(proc)
@@ -153,8 +155,53 @@ def cache_pair(args, prompts, proc):
     return {"turns": phases, "history_sha256": hashlib.sha256(json.dumps(history).encode()).hexdigest()}
 
 
+def two_chats(args, prompts, short, proc):
+    histories = [sum(prompts, []) + sum(reversed(prompts), []),
+                 sum(prompts[1:] + prompts[:1], []) + sum(prompts[2:] + prompts[:2], [])]
+    start_reads = process_reads(proc)
+    ready = threading.Barrier(2)
+    def cold(slot):
+        ready.wait(timeout=30)
+        if slot == 1 and args.peer_delay_ms:
+            time.sleep(args.peer_delay_ms / 1000)
+        return complete(args.port, histories[slot], 32, slot)
+    with ThreadPoolExecutor(2) as pool:
+        cold_runs = list(pool.map(cold, range(2)))
+    assert max(r["start"] for r in cold_runs) < min(r["start"] + r["elapsed"] for r in cold_runs)
+    assert all((r["timings"]["cache_n"], r["timings"]["prompt_n"]) == (0, 65536) for r in cold_runs)
+    cold_bytes = process_reads(proc) - start_reads
+
+    # Fixed inputs across policies. Warm extensions omit previously sampled outputs.
+    # After the first cached peer, replace its entire history, then extend the replacement.
+    long_history = histories[0] + sum(prompts, [])
+    peer_history = histories[1] + short
+    peer_runs = []
+    before = process_reads(proc)
+    with ThreadPoolExecutor(2) as pool:
+        pending = pool.submit(complete, args.port, long_history, 8, 0)
+        time.sleep(5)
+        for turn in range(5):
+            if turn == 1:
+                peer_history = short + prompts[2][:64]
+            elif turn > 1:
+                peer_history = peer_history + short
+            peer = complete(args.port, peer_history, 12, 1)
+            ti = peer["timings"]
+            if turn == 1:
+                assert ti["cache_n"] <= 1, ti
+            else:
+                assert len(peer_history) - len(short) - 8 <= ti["cache_n"] <= len(peer_history) - len(short), ti
+            peer_runs.append(peer)
+        extended = pending.result()
+    assert 65528 <= extended["timings"]["cache_n"] <= 65536
+    return dict(cold=cold_runs, long=extended, peers=peer_runs, cold_read_bytes=cold_bytes,
+                mixed_read_bytes=process_reads(proc)-before)
+
+
 def workloads(args, prompts, short, proc):
     port = args.port
+    if args.case == "two-chats":
+        return two_chats(args, prompts, short, proc)
     if args.case == "long-quality":
         def excerpt(path, count):
             text = subprocess.check_output(["git", "show", "ce9b51fd:" + path], cwd=ROOT).decode()
@@ -179,7 +226,7 @@ def workloads(args, prompts, short, proc):
             cached = end
         scores = score_frontier(args, history, tail[-128:], cached)
         return dict(quality=scores, history_sha256=hashlib.sha256(json.dumps(history).encode()).hexdigest())
-    if args.case == "cache-pair":
+    if args.case in ("cache-pair", "long-answers"):
         return cache_pair(args, prompts, proc)
     if args.case == "quality":
         return {"quality": score_frontier(args, prompts[0] + prompts[1])}
@@ -239,24 +286,19 @@ def monitor(proc, stop, path):
             stop.wait(2)
 
 
-def check_mixed_rows(records, results, cached_peer):
+def check_admitted_rows(records, expected):
     # Sum by task to catch skipped or double-counted prompt rows across slices.
-    counts = [{}, {}]
+    counts = [{} for _ in expected]
     for slot, task, rows, _, _ in records:
         counts[slot][task] = counts[slot].get(task, 0) + rows
-    assert list(counts[0].values()) == [
-        results[name]["timings"]["prompt_n"] for name in ("prefix", "long", "follow")
-    ]
-    assert list(counts[1].values()) == ([8192] if cached_peer else []) + [
-        results["short"]["timings"]["prompt_n"]
-    ]
+    assert [list(slot.values()) for slot in counts] == expected
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--case", choices=("mixed", "four", "long", "quality", "cache-pair", "long-quality"), default="mixed")
+    parser.add_argument("--case", choices=("mixed", "four", "long", "quality", "cache-pair", "long-quality", "two-chats", "long-answers"), default="mixed")
     parser.add_argument("--history", type=int, choices=(65536, 131072), default=65536,
                         help="actual history scored by long-quality")
     parser.add_argument("--cached-peer", action="store_true", help="give the late request an 8K cached history")
@@ -266,8 +308,12 @@ def main():
     parser.add_argument("--context", type=int, default=250000)
     parser.add_argument("--cache-mib", type=int, default=40960)
     parser.add_argument("--target-ms", type=int, default=0, help="zero uses fixed batches")
+    parser.add_argument("--peer-delay-ms", type=int, default=0,
+                        help="delay slot 1 in the two-chat cold pair to control arrival order")
     parser.add_argument("--port", type=int, default=18132)
     args = parser.parse_args()
+    if args.peer_delay_ms < 0 or (args.peer_delay_ms and args.case != "two-chats"):
+        parser.error("--peer-delay-ms takes a nonnegative delay for two-chats")
     args.out.mkdir(parents=True, exist_ok=False)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", args.port))
@@ -280,10 +326,11 @@ def main():
         env["DS4_N1X_PREFILL_TARGET_MS"] = str(args.target_ms)
     if args.admission_trace:
         env["LLAMA_ARG_LOG_VERBOSITY"] = "5"
-    settings = dict(vars(args), model=str(args.model), out=str(args.out), bin=str(args.bin))
+    slots = 2 if args.case == "two-chats" else 4
+    settings = dict(vars(args), slots=slots, model=str(args.model), out=str(args.out), bin=str(args.bin))
     with (args.out / "server.log").open("wb") as log:
         proc = subprocess.Popen([args.bin / "ds4-gguf-server.exe", args.model, "cuda",
-                                 str(args.context), str(args.port), "4"], env=env,
+                                 str(args.context), str(args.port), str(slots)], env=env,
                                 stdout=log, stderr=log, creationflags=subprocess.CREATE_NO_WINDOW)
         stop = threading.Event()
         sampler = threading.Thread(target=monitor, args=(proc, stop, args.out / "samples.csv"))
@@ -312,7 +359,14 @@ def main():
                 admissions = [list(map(int, row)) for row in records]
                 results["admissions_slot_task_rows_position_slice"] = admissions
                 if args.case == "mixed":
-                    check_mixed_rows(admissions, results, args.cached_peer)
+                    check_admitted_rows(admissions, [
+                        [results[name]["timings"]["prompt_n"] for name in ("prefix", "long", "follow")],
+                        ([8192] if args.cached_peer else []) + [results["short"]["timings"]["prompt_n"]],
+                    ])
+                elif args.case == "two-chats":
+                    tasks = [[results["cold"][0], results["long"]],
+                             [results["cold"][1], *results["peers"]]]
+                    check_admitted_rows(admissions, [[r["timings"]["prompt_n"] for r in slot] for slot in tasks])
             (args.out / "results.json").write_text(json.dumps(dict(settings=settings, **results), indent=2))
             print(args.case, args.target_ms, {k:round(v["elapsed"], 2) for k,v in results.items() if isinstance(v,dict)}, flush=True)
         finally:
