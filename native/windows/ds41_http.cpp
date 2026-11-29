@@ -1,4 +1,4 @@
-// Native HTTP host for the pinned DeepSeek 4.1 GGUF backend.
+// Native N1X entry points for the pinned GGUF backend.
 #include "working_set.hpp"
 #include <ggml-backend.h>
 #include <llama.h>
@@ -12,6 +12,7 @@
 #include <vector>
 
 int llama_server(int argc, char **argv);
+int llama_cli(int argc, char **argv);
 
 static bool positive_int(const char *text, int &value) {
     const char *end = text + std::strlen(text);
@@ -19,7 +20,80 @@ static bool positive_int(const char *text, int &value) {
     return parsed.ec == std::errc{} && parsed.ptr == end && value > 0;
 }
 
+static int serve(std::vector<std::string> &options, bool one_shot = false) {
+    for (const char *setting : {"LLAMA_ARG_TOOLS", "LLAMA_ARG_AGENT", "LLAMA_ARG_UI_MCP_PROXY",
+                                "LLAMA_ARG_MCP_SERVERS_CONFIG", "LLAMA_ARG_MCP_SERVERS_JSON"})
+        _putenv_s(setting, "");
+    std::vector<char *> args;
+    for (auto &option : options) args.push_back(option.data());
+    args.push_back(nullptr);
+    // Windows may charge driver allocations outside the process working set.
+    std::thread([] {
+        for (;;) {
+            MEMORYSTATUSEX mem{sizeof(mem)};
+            if (GlobalMemoryStatusEx(&mem) && (mem.ullAvailPhys < (2ULL << 30) || mem.ullAvailPageFile < (2ULL << 30))) {
+                fprintf(stderr, "ds4: stopping resident model at the 2 GiB Windows memory floor\n");
+                fflush(stderr);
+                TerminateProcess(GetCurrentProcess(), 2);
+            }
+            Sleep(100);
+        }
+    }).detach();
+    return (one_shot ? llama_cli : llama_server)(static_cast<int>(options.size()), args.data());
+}
+
+// The Rust profile parser supplies the checked paths and native arguments.
+// Terminate with the owning Rust process even if it is stopped during load.
+static bool watch_owner(const char *pid) {
+    int parent;
+    if (!positive_int(pid, parent)) return false;
+    HANDLE owner = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(parent));
+    if (!owner) return false;
+    std::thread([owner] {
+        if (WaitForSingleObject(owner, INFINITE) == WAIT_OBJECT_0)
+            TerminateProcess(GetCurrentProcess(), 0);
+        CloseHandle(owner);
+    }).detach();
+    return true;
+}
+
+static int serve_profile(int argc, char **argv) {
+    if (argc < 4 || !watch_owner(argv[2])) return 2;
+    n1x_working_set working_set;
+    if (!working_set.apply()) return 1;
+    std::vector<std::string> options = {argv[0]};
+    // Only expose the options the Rust hosts emit. Operator paths and prompt
+    // text are values, including when their first character is a dash.
+    static const std::vector<std::string> value_flags = {
+        "-m", "-md", "--spec-type", "--spec-draft-n-max", "-ngl", "-ot", "-fa", "-ctk", "-ctv",
+        "--device", "--spec-draft-ngl", "--alias", "--host", "--port", "-c", "-np",
+        "--kv-unified-per-slot", "-t", "-b", "-ub", "--fit", "--load-mode", "--cors-origins",
+        "--timeout", "-n", "--temp", "--top-p", "--min-p", "--seed", "--reasoning", "--system-prompt", "-p", "--chat-template-kwargs",
+    };
+    static const std::vector<std::string> switches = {
+        "--kv-unified", "--no-repack", "--cache-prompt", "--jinja", "--offline", "--no-warmup",
+        "--no-ui", "--simple-io", "--no-display-prompt", "--single-turn", "--no-reasoning-preserve",
+    };
+    for (int i = 3; i < argc; ++i) {
+        const std::string flag = argv[i];
+        options.push_back(flag);
+        if (std::find(switches.begin(), switches.end(), flag) != switches.end()) continue;
+        if (std::find(value_flags.begin(), value_flags.end(), flag) == value_flags.end() || i + 1 == argc) {
+            fprintf(stderr, "invalid native profile argument %s\n", flag.c_str());
+            return 2;
+        }
+        options.emplace_back(argv[++i]);
+    }
+    return serve(options, std::string(argv[1]) == "--native-one-shot");
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && (std::string(argv[1]) == "--native-profile" || std::string(argv[1]) == "--native-one-shot")) return serve_profile(argc, argv);
+    if (argc > 2 && std::string(argv[1]) == "--ds41f") {
+        if (!watch_owner(argv[2])) return 2;
+        argc -= 2;
+        argv += 2;
+    }
     if ((argc != 5 && argc != 6) || (std::string(argv[2]) != "cuda" && std::string(argv[2]) != "cpu")) {
         fprintf(stderr, "usage: ds4-gguf-server MODEL cuda|cpu CONTEXT_PER_SLOT PORT [MAX_SEQS]\n");
         return 2;
@@ -61,10 +135,6 @@ int main(int argc, char **argv) {
     }
     n1x_working_set working_set;
     if (!working_set.apply()) return 1;
-    // Tool calls belong to the HTTP client even when the operator also uses
-    // a separate llama-server with its own tools or MCP configuration.
-    for (const char *setting : {"LLAMA_ARG_TOOLS", "LLAMA_ARG_MCP_SERVERS_CONFIG", "LLAMA_ARG_MCP_SERVERS_JSON"})
-        _putenv_s(setting, "");
     // The long-context prefill graph reserves scratch for every sequence.
     // Keep its row budget bounded as aggregate context grows beyond 1M.
     const int total_ctx = context * slots;
@@ -122,20 +192,5 @@ int main(int argc, char **argv) {
     } else {
         options.insert(options.end(), {"--device", "none", "-ngl", "0"});
     }
-    std::vector<char *> args;
-    for (auto &option : options) args.push_back(option.data());
-    args.push_back(nullptr);
-    // Windows may charge driver allocations outside the process working set.
-    std::thread([] {
-        for (;;) {
-            MEMORYSTATUSEX mem{sizeof(mem)};
-            if (GlobalMemoryStatusEx(&mem) && (mem.ullAvailPhys < (2ULL << 30) || mem.ullAvailPageFile < (2ULL << 30))) {
-                fprintf(stderr, "ds41: stopping resident model at the 2 GiB Windows memory floor\n");
-                fflush(stderr);
-                TerminateProcess(GetCurrentProcess(), 2);
-            }
-            Sleep(100);
-        }
-    }).detach();
-    return llama_server(static_cast<int>(options.size()), args.data());
+    return serve(options);
 }

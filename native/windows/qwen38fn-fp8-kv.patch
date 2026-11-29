@@ -1,0 +1,69 @@
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -495,3 +495,8 @@
+     // see llama_kv_cache::get_n_kv_rows
+     uint32_t n_kv_rows = 0;
+ };
++
++void build_attn_scale_kv_inputs(ggml_context * ctx, const llama_kv_cache_context * mctx,
++                                ggml_tensor * & q, ggml_tensor * & k, ggml_tensor * & v, int32_t il);
++ggml_tensor * build_attn_scale_kv_output(ggml_context * ctx, const llama_kv_cache_context * mctx,
++                                         ggml_tensor * cur, int32_t il);
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -3401,7 +3401,7 @@
+     return (llm_graph_input_attn_kv *) res->add_input(std::move(inp));
+ }
+ 
+-static void build_attn_scale_kv_inputs(
++void build_attn_scale_kv_inputs(
+         ggml_context * ctx,
+         const llama_kv_cache_context * mctx,
+         ggml_tensor * & q,
+@@ -3425,7 +3425,7 @@
+     }
+ }
+ 
+-static ggml_tensor * build_attn_scale_kv_output(
++ggml_tensor * build_attn_scale_kv_output(
+         ggml_context * ctx,
+         const llama_kv_cache_context * mctx,
+         ggml_tensor * cur,
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -968,6 +968,9 @@
+         v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp->self_v_rot[il]);
+     }
+ 
++    const auto * mctx_cur = inp->mctx;
++    build_attn_scale_kv_inputs(ctx0, mctx_cur, q_cur, k_cur, v_cur, il);
++
+     // these nodes are added to the graph together so that they are not reordered
+     // by doing so, the number of splits in the graph is reduced
+     // expand k later to enable rope fusion which directly writes into k-v cache
+@@ -975,7 +978,6 @@
+     ggml_build_forward_expand(gf, v_cur);
+     ggml_build_forward_expand(gf, k_cur);
+ 
+-    const auto * mctx_cur = inp->mctx;
+ 
+     // store to KV cache
+     {
+@@ -997,6 +999,7 @@
+     cb(sel, "kq_mask_qsa", il);
+ 
+     ggml_tensor * cur = build_attn_mha(q, k, v, nullptr, sel, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
++    cur = build_attn_scale_kv_output(ctx0, mctx_cur, cur, il);
+     cb(cur, "kqv_out", il);
+ 
+     // the rotation is its own inverse, so undo it on the value side of the output
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -4514,7 +4514,6 @@
+             model->arch == LLM_ARCH_MISTRAL_LARGE4 ||
+             model->arch == LLM_ARCH_HY_V4 ||
+             model->arch == LLM_ARCH_MINIMAX_M3 ||
+-            model->arch == LLM_ARCH_QWEN4EXP ||
+             model->arch == LLM_ARCH_DFLASH)) {
+         LLAMA_LOG_ERROR("%s: FP8 cache is not supported for architecture '%s'\n", __func__, llm_arch_name(model->arch));
+         return nullptr;

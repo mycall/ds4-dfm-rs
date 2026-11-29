@@ -40,6 +40,8 @@ pub(crate) fn distributed_config(opt: &ds4_dist::Options) -> Option<ds4_core::Di
 #[derive(Debug)]
 pub struct ShadowArgs {
     pub model: Option<String>,
+    pub profile: Option<ds4_core::launch_profile::LaunchProfile>,
+    pub prepare_ple: Option<String>,
     pub mtp: Option<String>,
     pub mtp_draft: i32,
     pub mtp_margin: f32,
@@ -115,6 +117,8 @@ impl Default for ShadowArgs {
     fn default() -> Self {
         Self {
             model: Some("ds4flash.gguf".into()),
+            profile: None,
+            prepare_ple: None,
             mtp: None,
             mtp_draft: 1,
             mtp_margin: 3.0,
@@ -187,17 +191,25 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<ShadowArgs, 
     let mut parsed = ShadowArgs::default();
     let mut iter = args.into_iter().peekable();
     let _argv0 = iter.next();
+    let mut explicit_model = false;
+    let mut explicit_draft = false;
+    let mut profile_flags = Vec::new();
 
     while let Some(arg) = iter.next() {
+        profile_flags.push(arg.clone());
         match arg.as_str() {
             "-h" | "--help" => parsed.help = true,
+            "--prepare-ple" => parsed.prepare_ple = Some(require_value(&arg, iter.next())?),
+            "--profile" => parsed.profile = Some(require_value(&arg, iter.next())?.parse()?),
             "-m" | "--model" => {
+                explicit_model = true;
                 parsed.model = Some(require_value(&arg, iter.next())?);
             }
             "--mtp" => {
                 parsed.mtp = Some(require_value(&arg, iter.next())?);
             }
             "--mtp-draft" => {
+                explicit_draft = true;
                 parsed.mtp_draft = parse_positive_i32(&arg, &require_value(&arg, iter.next())?)?;
             }
             "--mtp-margin" => {
@@ -409,6 +421,53 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<ShadowArgs, 
         }
     }
     ds4_dist::prepare_engine_options(&parsed.dist)?;
+    if let Some(profile) = parsed.profile {
+        if profile == ds4_core::launch_profile::LaunchProfile::Qwen38fnBest {
+            for flag in &profile_flags {
+                if !matches!(
+                    flag.as_str(),
+                    "--profile"
+                        | "--help"
+                        | "-h"
+                        | "-m"
+                        | "--model"
+                        | "--identify"
+                        | "--inventory"
+                        | "--prepare-ple"
+                        | "-p"
+                        | "--prompt"
+                        | "--prompt-file"
+                        | "--backend"
+                        | "--cuda"
+                        | "--cpu"
+                        | "-c"
+                        | "--ctx"
+                        | "-n"
+                        | "--n-predict"
+                        | "-t"
+                        | "--threads"
+                        | "--nothink"
+                        | "--temp"
+                        | "--top-p"
+                        | "--min-p"
+                        | "--seed"
+                        | "--system"
+                        | "-sys"
+                        | "--think"
+                        | "--mtp"
+                        | "--mtp-draft"
+                ) {
+                    return Err(format!("{flag} is unsupported by the Qwen N1X CLI profile"));
+                }
+            }
+            if !explicit_draft {
+                parsed.mtp_draft = 3;
+            }
+        }
+        if !explicit_model && !parsed.help {
+            parsed.model = Some(profile.default_model()?.display().to_string());
+        }
+    }
     Ok(parsed)
 }
 
@@ -1481,6 +1540,8 @@ C-compatible flags (same names as `ds4 --help`):
   --temp F --top-p F --min-p F --seed N
   --think --nothink
   --dump-tokens --dump-logits FILE --dump-logprobs FILE --logprobs-top-k N
+  --prepare-ple DIR       Write the Qwen profile FP8 PLE sidecar into a new directory
+  --profile NAME          Select ds41f or qwen38fn-best
   -h, --help              Show this help
 
 --mtp attaches a family-specific predictor, including Hy4 DFly2. --dspark takes DeepSeek or Naive.
@@ -1531,6 +1592,101 @@ pub fn run(name: &str, mut args: ShadowArgs) -> Result<i32, String> {
     if args.help {
         print!("{}", help_text(name));
         return Ok(0);
+    }
+    if args.prepare_ple.is_some()
+        && args.profile != Some(ds4_core::launch_profile::LaunchProfile::Qwen38fnBest)
+    {
+        return Err("--prepare-ple requires --profile qwen38fn-best".into());
+    }
+    if let Some(profile) = args.profile {
+        let model = args.model.as_deref().ok_or("profile requires a model")?;
+        profile.check_target(std::path::Path::new(model))?;
+        if let Some(output) = &args.prepare_ple {
+            let parent = std::path::Path::new(model)
+                .parent()
+                .ok_or("invalid checkpoint directory")?;
+            ds4_core::launch_profile::prepare_ple(
+                &parent.join("ple-table-fp8"),
+                std::path::Path::new(output),
+            )
+            .map_err(|e| e.to_string())?;
+            println!("Prepared native FP8 PLE sidecar at {output}");
+            return Ok(0);
+        }
+        if args.identify {
+            let description = match profile {
+                ds4_core::launch_profile::LaunchProfile::Ds41f => {
+                    "profile=ds41f architecture=deepseek41"
+                }
+                ds4_core::launch_profile::LaunchProfile::Qwen38fnBest => {
+                    "profile=qwen38fn-best architecture=qwen4_exp weights=W4A16-AutoRound-hybrid"
+                }
+            };
+            println!("{description} target={model}");
+            return Ok(0);
+        }
+        if profile == ds4_core::launch_profile::LaunchProfile::Qwen38fnBest {
+            if args.inventory {
+                println!(
+                    "{}",
+                    ds4_core::launch_profile::qwen_inventory(std::path::Path::new(model))?
+                );
+                return Ok(0);
+            }
+            #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+            {
+                let mut cmd = ds4_core::launch_profile::qwen_command(
+                    std::path::Path::new(model),
+                    args.mtp.as_deref(),
+                    Some(args.mtp_draft as u32),
+                    args.backend,
+                    true,
+                )?;
+                cmd.args([
+                    "--fit",
+                    "off",
+                    "--no-repack",
+                    "--load-mode",
+                    "mmap",
+                    "--jinja",
+                    "--offline",
+                    "--no-warmup",
+                    "-c",
+                    &(if args.ctx_set { args.ctx } else { 262144 }).to_string(),
+                    "-t",
+                    &(if args.threads > 0 { args.threads } else { 12 }).to_string(),
+                    "-n",
+                    &args.n_predict.to_string(),
+                    "--temp",
+                    &args.temp.to_string(),
+                    "--top-p",
+                    &args.top_p.to_string(),
+                    "--min-p",
+                    &args.min_p.to_string(),
+                    "--simple-io",
+                    "--no-display-prompt",
+                ]);
+                if args.seed != 0 {
+                    cmd.args(["--seed", &args.seed.to_string()]);
+                }
+                if args.nothink {
+                    cmd.args(["--reasoning", "off"]);
+                }
+                if !args.system.is_empty() {
+                    cmd.arg("--system-prompt").arg(&args.system);
+                }
+                if args.prompt.is_some() || args.prompt_file.is_some() {
+                    cmd.args(["--single-turn", "-p"]).arg(prompt_text(&args)?);
+                }
+                return cmd
+                    .status()
+                    .map_err(|e| e.to_string())?
+                    .code()
+                    .ok_or("native N1X CLI terminated".into());
+            }
+            #[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
+            return Err("qwen38fn-best requires the native Windows ARM64 N1X build".into());
+        }
     }
     if eval_plan(&args) == EvalPlan::Skip {
         return run_dump_tokens_cli(&args);
@@ -2011,6 +2167,22 @@ mod tests {
         std::iter::once("ds4-rs".to_string())
             .chain(parts.iter().map(|s| (*s).to_string()))
             .collect()
+    }
+
+    #[test]
+    fn qwen_profile_respects_explicit_model_and_draft_order() {
+        for opts in [
+            ["--profile", "qwen38fn-best", "-m", "test.gguf"],
+            ["-m", "test.gguf", "--profile", "qwen38fn-best"],
+        ] {
+            let parsed = parse_args(args(&opts)).unwrap();
+            assert_eq!(parsed.model.as_deref(), Some("test.gguf"));
+            assert_eq!(parsed.mtp_draft, 3);
+        }
+        let parsed = parse_args(args(&["--mtp-draft", "1", "--profile", "qwen38fn-best"])).unwrap();
+        assert_eq!(parsed.mtp_draft, 1);
+        assert!(parse_args(args(&["--profile", "typo"])).is_err());
+        assert!(parse_args(args(&["--profile", "qwen38fn-best", "--serving-check"])).is_err());
     }
 
     #[test]

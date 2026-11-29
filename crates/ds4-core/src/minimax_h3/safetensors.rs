@@ -36,6 +36,7 @@ pub const MAX_RANK: usize = 8;
 /// `h3_dtype` (`h3_safetensors.h:9-23`), minus the UNKNOWN failure case.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dtype {
+    F8E4m3, // opt-in for Qwen hybrid shards
     Bool,
     I8,
     U8,
@@ -75,6 +76,7 @@ impl Dtype {
     /// `h3_dtype_name` (`h3_safetensors.c:220-238`).
     pub fn name(self) -> &'static str {
         match self {
+            Self::F8E4m3 => "F8_E4M3",
             Self::Bool => "BOOL",
             Self::I8 => "I8",
             Self::U8 => "U8",
@@ -94,7 +96,7 @@ impl Dtype {
     /// `h3_dtype_size` (`h3_safetensors.c:200-217`).
     pub fn size(self) -> u64 {
         match self {
-            Self::Bool | Self::I8 | Self::U8 => 1,
+            Self::F8E4m3 | Self::Bool | Self::I8 | Self::U8 => 1,
             Self::I16 | Self::U16 | Self::F16 | Self::Bf16 => 2,
             Self::I32 | Self::U32 | Self::F32 => 4,
             Self::I64 | Self::U64 | Self::F64 => 8,
@@ -393,6 +395,13 @@ impl std::error::Error for StError {}
 /// Tensors come back sorted by name so two inventories compare textually;
 /// the reference keeps them in header order, which a diff sorts anyway.
 pub fn read_shard(path: &Path) -> Result<Shard, StError> {
+    read_shard_with_types(path, Dtype::parse)
+}
+
+pub(crate) fn read_shard_with_types(
+    path: &Path,
+    parse_dtype: fn(&str) -> Option<Dtype>,
+) -> Result<Shard, StError> {
     let file = File::open(path).map_err(|error| StError::Io {
         path: path.to_path_buf(),
         detail: error.to_string(),
@@ -441,15 +450,17 @@ pub fn read_shard(path: &Path) -> Result<Shard, StError> {
         if name == "__metadata__" {
             continue;
         }
-        tensors.push(parse_tensor(name, entry, data_start, file_size).map_err(
-            |error| match error {
-                StError::Header { detail, .. } => StError::Header {
-                    path: path.to_path_buf(),
-                    detail: format!("{name}: {detail}"),
-                },
-                other => other,
-            },
-        )?);
+        tensors.push(
+            parse_tensor(name, entry, data_start, file_size, parse_dtype).map_err(|error| {
+                match error {
+                    StError::Header { detail, .. } => StError::Header {
+                        path: path.to_path_buf(),
+                        detail: format!("{name}: {detail}"),
+                    },
+                    other => other,
+                }
+            })?,
+        );
     }
 
     tensors.sort_by(|left, right| left.name.cmp(&right.name));
@@ -469,6 +480,7 @@ fn parse_tensor(
     value: &Value,
     data_start: u64,
     file_size: u64,
+    parse_dtype: fn(&str) -> Option<Dtype>,
 ) -> Result<Tensor, StError> {
     let entry = value.as_object().ok_or_else(|| StError::Header {
         path: PathBuf::new(),
@@ -479,7 +491,7 @@ fn parse_tensor(
         .get("dtype")
         .and_then(Value::as_str)
         .ok_or_else(|| incomplete("dtype"))?;
-    let dtype = Dtype::parse(dtype_name).ok_or_else(|| StError::Dtype {
+    let dtype = parse_dtype(dtype_name).ok_or_else(|| StError::Dtype {
         name: name.to_string(),
         dtype: dtype_name.to_string(),
     })?;

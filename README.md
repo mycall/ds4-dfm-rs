@@ -111,14 +111,14 @@ $model = (Get-ChildItem -LiteralPath $modelDir -Filter '*-00001-of-*.gguf').Full
 .\target\n1x\ds4.exe -m $model --cuda --ctx 512 --nothink --temp 0 -p 'What is two plus two? Reply with just the digit.' -n 8
 ```
 
-For resident OpenCode sessions, use the N1X GGUF HTTP host from PowerShell:
+For a DeepSeek OpenCode session, select the DSv41F profile explicitly:
 
 ```powershell
-.\ds4-n1x.ps1 start
-.\ds4-n1x.ps1 status
+.\ds4-n1x.ps1 start -Profile ds41f
+.\ds4-n1x.ps1 status -Profile ds41f
 opencode run -m ds4-drm-rs/DeepSeek-V4.1-Flash-1017-unsloth-UD-IQ2_XXS "Say hello."
 # After the session
-.\ds4-n1x.ps1 stop
+.\ds4-n1x.ps1 stop -Profile ds41f
 ```
 
 `start` waits for readiness at `http://127.0.0.1:8081/health`. Its default is
@@ -126,7 +126,7 @@ four slots with a requested context of 250,000 tokens each. Use `-MaxSeqs`
 to change concurrency and `-Context` to change the per-slot capacity.
 The slots share model weights and each needs its own attention state.
 The repository OpenCode configuration targets compaction at 225,000 tokens.
-For the full model context, use `start -Context 1048576` and match the
+For the full model context, use `start -Profile ds41f -Context 1048576` and match the
 OpenCode model limit and compaction buffer to the desired threshold.
 For OpenCode, set the provider base URL to `http://127.0.0.1:8081/v1`, enable
 text and tools, and match the configured context to the server. The wire model ID
@@ -159,7 +159,7 @@ $env:DS4_N1X_SEED_EXPERTS = 'learned'
 $env:LLAMA_ARG_CACHE_RAM = '512'
 $env:LLAMA_ARG_SPEC_DRAFT_MODEL = Join-Path $HOME 'models/deepseek-ai/DeepSeek-V4.1-Flash-1017/experimental/DeepSeek-V4.1-Flash-1017-DSpark-IQ2_XXS-imx-dflash.gguf'
 $env:LLAMA_ARG_SPEC_DRAFT_N_MAX = '5'
-.\ds4-n1x.ps1 start -MaxSeqs 1 -Context 32768
+.\ds4-n1x.ps1 start -Profile ds41f -MaxSeqs 1 -Context 32768
 ```
 
 On this 40-layer, 384-expert configuration, `learned` (also `1`) uses per-layer
@@ -195,6 +195,31 @@ when an evicted text history returns. Select `oldest` for oldest-saved
 eviction. Both policies use the same prefix and adapter checks on restore.
 See the [N1X cache measurements](docs/benchmarks/n1x-cache-policies.md) for
 the tested budgets, expert read volumes and workload tradeoffs.
+
+The N1X launcher and repository OpenCode configuration default to Qwen3.8
+Flash Next (`qwen38fn-best`). Use `-Profile ds41f` for DeepSeek. Qwen preparation reads the
+AutoRound W4A16 hybrid checkpoint, FP8 PLE source and DFlash2 checkpoint
+from sibling directories under your model root. Run once after the N1X build.
+Pass a Python interpreter with the dependencies from
+`target/n1x/llama-src/requirements/requirements-convert_hf_to_gguf.txt`
+installed. Conversion needs about 179 GB of additional disk space, including
+the separately reusable PLE sidecar.
+
+```powershell
+.\ds4-n1x.ps1 prepare -Python <converter-python.exe>
+.\ds4-n1x.ps1 start
+.\ds4-n1x.ps1 run "What is two plus two?"
+.\ds4-n1x.ps1 stop
+```
+
+The Rust server spelling is `.\target\n1x\ds4-server.exe --profile qwen38fn-best`.
+For a standalone generation, run
+`.\target\n1x\ds4.exe --profile qwen38fn-best --nothink -n 32 -p "What is two plus two?"`.
+Use `--check-config` to check the prepared GGUF pair before loading weights.
+The Rust CLI supports `--identify` and `--inventory` on the source checkpoint.
+The native backend uses three DFlash2 draft tokens by default. Context and KV
+storage are shared across slots. It uses the native server's prompt cache.
+The n1x-ai LMCache service and its existing cache volume are separate.
 
 On the N1X CUDA endpoint, `DS4_N1X_PREFILL_ROWS` sets the startup row
 ceiling (default 2048). Wider batches can reduce expert reads and require
@@ -255,7 +280,7 @@ the full stack, so a generation step still chooses one next token.
 ```powershell
 $env:DS4_N1X_LOOP_LAYERS = '15-18'
 $env:DS4_N1X_LOOP_REPEATS = '2'   # 48 logical layers on the 40-layer checkpoint
-.\ds4-n1x.ps1 run "What is two plus two?" -MaxTokens 8
+.\ds4-n1x.ps1 run "What is two plus two?" -Profile ds41f -MaxTokens 8
 Remove-Item Env:DS4_N1X_LOOP_LAYERS, Env:DS4_N1X_LOOP_REPEATS
 ```
 
@@ -271,7 +296,7 @@ repeat with more experts resident on the GPU.
 ```powershell
 $env:DS4_N1X_LOOP_LAYERS = '15-18'
 $env:LLAMA_ARG_MOE_CACHE_MIB = '65536'
-.\ds4-n1x.ps1 start
+.\ds4-n1x.ps1 start -Profile ds41f
 ```
 
 Repeated visits share resident expert weights when they use the same GPU

@@ -12,6 +12,7 @@ LOOP_PATCH = WINDOWS / "ds41-layer-loop.patch"
 LOOP_CACHE_PATCH = WINDOWS / "ds41-loop-expert-cache.patch"
 LOOP_DEPTH_PATCH = WINDOWS / "ds41-loop-depth.patch"
 PREFILL_PATCH = WINDOWS / "ds41-prefill-controller.patch"
+QWEN_KV_PATCH = WINDOWS / "qwen38fn-fp8-kv.patch"
 HEADERS = ("ds41_cache_policy.hpp", "ds41_expert_read.hpp", "ds41_expert_upload.hpp")
 
 
@@ -33,7 +34,7 @@ def check_upgrade(source, test, crlf):
     pin = git(source, "rev-parse", "HEAD").decode().strip()
     git(test, "update-ref", "HEAD", pin)
     paths = {"README.md"}
-    for patch in WINDOWS.glob("ds41-*.patch"):
+    for patch in [*WINDOWS.glob("ds41-*.patch"), QWEN_KV_PATCH]:
         paths.update(row.split("\t", 2)[2] for row in git(test, "apply", "--numstat", patch).decode().splitlines())
     git(test, "read-tree", pin)
     git(test, "checkout-index", "--", *sorted(paths))
@@ -56,6 +57,7 @@ def check_upgrade(source, test, crlf):
         assert (test / "src" / header).read_bytes() == (WINDOWS / header).read_bytes()
 
     # Upgrade a checkout already running the original layer repeat.
+    git(test, "apply", "--reverse", QWEN_KV_PATCH)
     git(test, "apply", "--reverse", PREFILL_PATCH)
     git(test, "apply", "--reverse", LOOP_DEPTH_PATCH)
     git(test, "apply", "--reverse", LOOP_CACHE_PATCH)
@@ -63,6 +65,7 @@ def check_upgrade(source, test, crlf):
     assert snapshot(test) == latest
 
     # Recreate the five-patch checkout produced before header receipts.
+    git(test, "apply", "--reverse", QWEN_KV_PATCH)
     git(test, "apply", "--reverse", PREFILL_PATCH)
     git(test, "apply", "--reverse", LOOP_DEPTH_PATCH)
     git(test, "apply", "--reverse", LOOP_CACHE_PATCH)
@@ -108,7 +111,7 @@ def check_upgrade(source, test, crlf):
     # previous revision existed only in a developer's working copy.
     local_build = test.parent / ("build-" + str(crlf))
     local_build.mkdir()
-    for file in [WINDOWS / "update-llama-source.ps1", *WINDOWS.glob("ds41-*.patch"),
+    for file in [WINDOWS / "update-llama-source.ps1", *WINDOWS.glob("ds41-*.patch"), QWEN_KV_PATCH,
                  *(WINDOWS / header for header in HEADERS)]:
         shutil.copyfile(file, local_build / file.name)
     git(local_build, "init", "--quiet")

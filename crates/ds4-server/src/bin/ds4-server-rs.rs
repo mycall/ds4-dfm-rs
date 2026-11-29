@@ -2,6 +2,9 @@
 //! native FFI when `-m` opens a model. Continuation registry is host-owned.
 //! Incremental live DSML tool projection is host-owned.
 
+#[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+mod n1x_profile;
+
 use ds4_core::{
     attach_host_quote, caps_from_ident, identify_gguf, probe_dspark_sidecar, probe_model_artifact,
     probe_mtp_sidecar, probe_vision_sidecar, resolve_plan, Backend, DistributedConfig,
@@ -101,6 +104,7 @@ fn number_arg<T: std::str::FromStr>(flag: &str, value: Option<String>) -> T {
 fn main() {
     let mut cfg = ServerConfig::default();
     let mut model_path: Option<String> = None;
+    let mut profile: Option<ds4_core::launch_profile::LaunchProfile> = None;
     let mut mtp_path: Option<String> = None;
     let mut backend = Backend::Cuda;
     let mut n_threads = 0i32;
@@ -120,7 +124,11 @@ fn main() {
     // The reference's two exact-replay switches (`ds4_help.c:378-379`).
     let mut tool_memory = ToolMemoryConfig::default();
     let mut args = std::env::args().skip(1);
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    let mut explicit_flags = Vec::new();
     while let Some(arg) = args.next() {
+        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+        explicit_flags.push(arg.clone());
         if dist
             .parse_arg(&arg, &mut args)
             .unwrap_or_else(|error| cli_error(&format!("ds4-server-rs: {error}")))
@@ -140,6 +148,14 @@ fn main() {
                     .next()
                     .and_then(|p| p.parse().ok())
                     .unwrap_or_else(|| usage());
+            }
+            "--profile" => {
+                profile = Some(
+                    args.next()
+                        .unwrap_or_else(|| usage())
+                        .parse()
+                        .unwrap_or_else(|e: String| cli_error(&e)),
+                )
             }
             "--model-id" => cfg.model_id = args.next().unwrap_or_else(|| usage()),
             "--model" | "-m" => {
@@ -358,6 +374,53 @@ fn main() {
             other => {
                 eprintln!("ds4-server-rs: unknown argument {other}");
                 std::process::exit(2);
+            }
+        }
+    }
+    if let Some(profile) = profile {
+        let path = model_path.get_or_insert_with(|| {
+            profile
+                .default_model()
+                .unwrap_or_else(|e| cli_error(&e))
+                .display()
+                .to_string()
+        });
+        if profile == ds4_core::launch_profile::LaunchProfile::Qwen38fnBest {
+            #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+            std::process::exit(
+                n1x_profile::serve(
+                    Path::new(path),
+                    &cfg,
+                    &serve_req,
+                    backend,
+                    &explicit_flags,
+                    n_threads,
+                    mtp_path.as_deref(),
+                )
+                .unwrap_or_else(|e| cli_error(&e)),
+            );
+            #[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
+            cli_error("qwen38fn-best currently requires the native Windows ARM64 N1X build");
+        }
+        profile
+            .check_target(Path::new(path))
+            .unwrap_or_else(|e| cli_error(&e));
+        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+        if profile == ds4_core::launch_profile::LaunchProfile::Ds41f {
+            std::process::exit(
+                n1x_profile::serve_ds41(
+                    Path::new(path),
+                    &cfg,
+                    &serve_req,
+                    backend,
+                    &explicit_flags,
+                )
+                .unwrap_or_else(|e| cli_error(&e)),
+            );
+        }
+        if cfg.model_id == "ds4" {
+            if let Some(id) = model_id_from_gguf_path(path) {
+                cfg.model_id = id;
             }
         }
     }
@@ -1436,7 +1499,7 @@ mod v41_controls {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ds4-server-rs [--version] [--host HOST] [--port PORT] [--listen HOST PORT] [--model-id ID] [-m GGUF] [--vision GGUF] [--vision-gguf GGUF] [--mtp GGUF] [--mtp-mode off|auto|on] [--backend cuda|cpu|metal|--cuda] [--tokens N|-n N] [--temp T] [--top-p P] [--top-k K] [--min-p P] [--seed N] [-c N] [--max-seqs N|auto] [--prefix-reuse off|exact|partial|auto] [--prefill-chunk N] [--prefill-chunk-live N] [--native-chunk N] [--print-plan] [--check-config] [-t N] [--mtp-draft N] [--mtp-margin N] [--mem-floor-gb N] [--cors]\n\
+        "usage: ds4-server-rs [--version] [--host HOST] [--port PORT] [--listen HOST PORT] [--model-id ID] [--profile ds41f|qwen38fn-best] [-m MODEL] [--vision GGUF] [--vision-gguf GGUF] [--mtp GGUF] [--mtp-mode off|auto|on] [--backend cuda|cpu|metal|--cuda] [--tokens N|-n N] [--temp T] [--top-p P] [--top-k K] [--min-p P] [--seed N] [-c N] [--max-seqs N|auto] [--prefix-reuse off|exact|partial|auto] [--prefill-chunk N] [--prefill-chunk-live N] [--native-chunk N] [--print-plan] [--check-config] [-t N] [--mtp-draft N] [--mtp-margin N] [--mem-floor-gb N] [--cors]\n\
          [--ssd-streaming] [--ssd-streaming-cache-experts auto|N|GB] [--ssd-streaming-cold]\n\
          [--ignore-eos-in-reasoning] [--ignore-eos]\n\
 Disk KV: [--kv-disk-dir DIR] [--kv-disk-space-mb N] [--kv-disk-space 32G] [--kv-cache-min-tokens N]\n\

@@ -20,7 +20,7 @@ $options = @('-G', 'Ninja', "-DDS4_N1X_POLICY_LIB=$($policy.Replace('\','/')).li
     '-DLLAMA_BUILD_APP=OFF', '-DLLAMA_BUILD_UI=OFF', '-DLLAMA_OPENSSL=OFF', '-DLLAMA_USE_PREBUILT_UI=OFF', "-DGGML_CUDA=$cuda")
 if (!$CpuOnly) { $options += @('-DCMAKE_CUDA_ARCHITECTURES=121a', "-DCMAKE_CUDA_HOST_COMPILER=$((Get-Command cl.exe).Source)") }
 Invoke-Checked cmake (@('-S', $src, '-B', $build) + $options)
-Invoke-Checked cmake @('--build', $build, '--target', 'llama-server-impl', '--parallel', '10')
+Invoke-Checked cmake @('--build', $build, '--target', 'llama-cli-impl', '--parallel', '10')
 # Separate DLL keeps the engine's vendored ggml stubs isolated from llama.cpp.
 Invoke-Checked clang-cl @('/nologo', '/LD', '/O2', '/MD', '/clang:-mcpu=native', '/std:c++17', '/EHs',
     "-I$PSScriptRoot/../..", "-I$src/include", "-I$src/ggml/include", "$PSScriptRoot/ds41_gguf.cpp", "/Fo$Out/ds41_gguf.obj",
@@ -28,7 +28,7 @@ Invoke-Checked clang-cl @('/nologo', '/LD', '/O2', '/MD', '/clang:-mcpu=native',
     "$build/src/llama.lib", "$build/ggml/src/ggml.lib", "$build/ggml/src/ggml-base.lib")
 Invoke-Checked clang-cl @('/nologo', '/O2', '/MD', '/clang:-mcpu=native', '/std:c++17', '/EHsc',
     "-I$src/include", "-I$src/ggml/include", "$PSScriptRoot/ds41_http.cpp", "/Fo$Out/ds41_http.obj",
-    '/link', "/OUT:$Out/ds4-gguf-server.exe", "$build/tools/server/llama-server-impl.lib",
+    '/link', "/OUT:$Out/ds4-gguf-server.exe", "$build/tools/server/llama-server-impl.lib", "$build/tools/cli/llama-cli-impl.lib",
     "$build/src/llama.lib", "$build/ggml/src/ggml.lib", "$build/ggml/src/ggml-base.lib")
 Copy-Item "$build/bin/*.dll" -Destination $Out -Force
 if ($Smoke) {

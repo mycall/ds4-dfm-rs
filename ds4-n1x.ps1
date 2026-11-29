@@ -2,10 +2,12 @@
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('status', 'build', 'test', 'run', 'start', 'stop', 'help')]
+    [ValidateSet('status', 'build', 'prepare', 'test', 'run', 'start', 'stop', 'help')]
     [string]$Action = 'status',
     [Parameter(Position = 1)]
     [string]$Prompt,
+    [ValidateSet('ds41f', 'qwen38fn-best')]
+    [string]$Profile = 'qwen38fn-best',
     [string]$Model = "$HOME/models/deepseek-ai/DeepSeek-V4.1-Flash-1017/unsloth/UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf",
     [ValidateSet('cuda', 'cpu')]
     [string]$Backend = 'cuda',
@@ -14,7 +16,8 @@ param(
     [ValidateRange(1, 2147483647)]
     [int]$Context = 512,
     [ValidateRange(1, 2147483647)]
-    [int]$MaxSeqs
+    [int]$MaxSeqs,
+    [string]$Python = 'python'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -26,22 +29,94 @@ $exe = Join-Path $PSScriptRoot 'target/n1x/ds4.exe'
 $server = Join-Path $PSScriptRoot 'target/n1x/ds4-gguf-server.exe'
 $url = 'http://127.0.0.1:8081'
 $log = Join-Path $PSScriptRoot 'target/n1x/http.stderr.log'
-function Get-ResidentServer {
-    Get-Process -Name ds4-gguf-server -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $server }
+$qwen = $Profile -eq 'qwen38fn-best'
+$modelId = 'DeepSeek-V4.1-Flash-1017-unsloth-UD-IQ2_XXS'
+if ($qwen) {
+    $server = Join-Path $PSScriptRoot 'target/n1x/ds4-server.exe'
+    $log = Join-Path $PSScriptRoot 'target/n1x/qwen38fn-best.stderr.log'
+    $modelId = 'qwen/qwen38fn-best'
+    if (!$PSBoundParameters.ContainsKey('Model')) {
+        $Model = Join-Path $HOME 'models/Qwen3.8-Flash-Next-W4A16-AutoRound-hybrid'
+    }
+}
+function Get-ResidentServer([switch]$OtherProfile) {
+    if ($OtherProfile) {
+        if ($qwen) {
+            $qwen = $false
+            $server = Join-Path $PSScriptRoot 'target/n1x/ds4-gguf-server.exe'
+        } else {
+            $qwen = $true
+            $server = Join-Path $PSScriptRoot 'target/n1x/ds4-server.exe'
+        }
+    }
+    $name = [IO.Path]::GetFileName($server)
+    foreach ($candidate in Get-CimInstance Win32_Process -Filter "Name = '$name'") {
+        if ($candidate.ExecutablePath -ne $server) { continue }
+        if ($qwen) {
+            if ($candidate.CommandLine -notmatch '(?:^|\s)--profile\s+"?qwen38fn-best"?(?:\s|$)') { continue }
+        } elseif ($candidate.CommandLine -match '(?:^|\s)--native-(?:profile|one-shot)(?:\s|$)') { continue }
+        Get-Process -Id $candidate.ProcessId -ErrorAction SilentlyContinue
+    }
+}
+function Test-ProfileReady {
+    try {
+        if ((Invoke-RestMethod "$url/health" -TimeoutSec 2).status -ne 'ok') { return $false }
+        return (Invoke-RestMethod "$url/v1/models" -TimeoutSec 2).data.id -contains $modelId
+    } catch { return $false }
+}
+if (!$qwen -and $PSBoundParameters.ContainsKey('Profile') -and $PSBoundParameters.ContainsKey('Model') -and
+    $Action -in @('start', 'run', 'test', 'status')) {
+    & $exe --profile $Profile -m $Model --identify | Out-Host
+    if ($LASTEXITCODE) { throw 'Model does not match the selected profile.' }
+}
+if ($Action -in @('run','start','test','build') -and (Get-ResidentServer -OtherProfile)) {
+    throw 'Stop the other native profile before using the GPU or rebuilding its binaries.'
 }
 switch ($Action) {
+    'prepare' {
+        if (!$qwen) { throw 'prepare applies to -Profile qwen38fn-best.' }
+        $source = (Get-Item -LiteralPath $Model).FullName
+        $models = Split-Path -LiteralPath $source
+        $output = Join-Path $models 'qwen38fn-best-native'
+        if (Test-Path -LiteralPath $output) {
+            & $server --profile $Profile -m (Join-Path $output 'target.gguf') --check-config
+            if ($LASTEXITCODE) { throw "Existing native artifacts did not pass --check-config in $output." }
+            return
+        }
+        & $exe --profile $Profile -m $source --inventory
+        if ($LASTEXITCODE) { throw 'W4 target inventory failed.' }
+        $ple = Join-Path $models 'ds4-qwen38fn-ple-fp8'
+        if (!(Test-Path -LiteralPath $ple)) {
+            & $exe --profile $Profile -m $source --prepare-ple $ple
+            if ($LASTEXITCODE) { throw 'FP8 PLE preparation failed.' }
+        }
+        $stage = New-Item -ItemType Directory -Path "$output.partial-$PID" -ErrorAction Stop
+        $draft = Join-Path $models 'Qwen3.8-Flash-Next-DFlash2'
+        & $Python "$PSScriptRoot/target/n1x/llama-src/convert_hf_to_gguf.py" $draft --target-model-dir $source --outtype bf16 --outfile (Join-Path $stage.FullName 'dflash2.gguf')
+        if ($LASTEXITCODE) { throw "DFlash2 conversion failed in $stage." }
+        & $Python "$PSScriptRoot/native/windows/prepare-qwen38fn.py" $source $ple (Join-Path $stage.FullName 'target.gguf')
+        if ($LASTEXITCODE) { throw "W4 conversion failed in $stage." }
+        & $server --profile $Profile -m (Join-Path $stage.FullName 'target.gguf') --check-config
+        if ($LASTEXITCODE) { throw "Native target/draft validation failed in $stage." }
+        # Publish both files together. Directory.Move fails if another preparer won.
+        [IO.Directory]::Move($stage.FullName, $output)
+        "Prepared $output"
+        return
+    }
     'help' {
         @'
-.\ds4-n1x.ps1 status                       Show executable, first shard, and active CLI processes
-.\ds4-n1x.ps1 start                        Serve four slots on localhost:8081 (250000 tokens per slot)
+.\ds4-n1x.ps1 status                       Show the selected profile, target, and server readiness
+.\ds4-n1x.ps1 start                        Serve Qwen3.8 Flash Next on localhost:8081
 .\ds4-n1x.ps1 stop                         Release the resident model and GPU cache
+.\ds4-n1x.ps1 prepare -Profile qwen38fn-best   Convert the W4 target, PLE and DFlash2 for native serving
 .\ds4-n1x.ps1 build                        Build the native hosts and run model-free smoke checks
 .\ds4-n1x.ps1 test                         Test the resident HTTP server, or the CLI when stopped
 .\ds4-n1x.ps1 run "What is two plus two?"  Generate one answer and exit
 
+The default profile is qwen38fn-best. Use -Profile ds41f for DeepSeek. Qwen uses the prepared W4 target and DFlash2 drafter.
 Start, run and test accept -Backend cuda|cpu and -Model <first-shard.gguf>.
-Start accepts -MaxSeqs and -Context (tokens per slot).
-CUDA start reads DS4_N1X_PREFILL_ROWS (default 2048). Set DS4_N1X_PREFILL_TARGET_MS
+Start accepts -MaxSeqs and -Context. Qwen shares context across slots.
+DeepSeek CUDA start reads DS4_N1X_PREFILL_ROWS (default 2048). Set DS4_N1X_PREFILL_TARGET_MS
 to enable live slicing for competing text requests. The startup cap sets scratch size.
 Run also accepts -MaxTokens (default 64) and -Context (default 512).
 '@
@@ -52,17 +127,19 @@ Run also accepts -MaxTokens (default 64) and -Context (default 512).
         $resident = Get-ResidentServer
         $ready = $false
         if ($resident) {
-            try { $ready = (Invoke-RestMethod "$url/health" -TimeoutSec 2).status -eq 'ok' } catch {}
+            $ready = Test-ProfileReady
         }
         [pscustomobject]@{
+            Profile = $Profile
             ServerPid = @($resident | Select-Object -ExpandProperty Id) -join ', '
             Endpoint = "$url/v1"
             Ready = $ready
             ServerLog = $log
             Executable = $exe
             Built = Test-Path -LiteralPath $exe -PathType Leaf
+            Target = $Model
             FirstShard = $Model
-            FirstShardPresent = Test-Path -LiteralPath $Model -PathType Leaf
+            FirstShardPresent = Test-Path -LiteralPath $Model
             RunningPids = @($running | Select-Object -ExpandProperty Id) -join ', '
         }
         return
@@ -70,39 +147,64 @@ Run also accepts -MaxTokens (default 64) and -Context (default 512).
     'stop' {
         $resident = Get-ResidentServer
         if ($resident) {
+            $children = if ($qwen) {
+                foreach ($p in $resident) {
+                    Get-CimInstance Win32_Process -Filter "Name = 'ds4-gguf-server.exe' AND ParentProcessId = $($p.Id)" |
+                        ForEach-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
+                }
+            }
             $resident | Stop-Process -ErrorAction Stop
             foreach ($p in $resident) { $p.WaitForExit() }
+            foreach ($child in $children) { $child.WaitForExit() }
             'Stopped resident GGUF server.'
         } else { 'Resident GGUF server is stopped.' }
         return
     }
     'start' {
-        if (Get-ResidentServer) { throw 'The server is already running. Use status or stop.' }
-        if (Get-Process -Name ds4 -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe }) {
-            throw 'Wait for the active one-shot generation to finish before starting the resident server.'
+        $resident = Get-ResidentServer
+        if ($resident) {
+            if (@('Model', 'Context', 'Backend', 'MaxSeqs') | Where-Object { $PSBoundParameters.ContainsKey($_) }) {
+                throw "Stop the running $Profile server before applying launch options."
+            }
+            if (Test-ProfileReady) {
+                Write-Host "$Profile is already ready at $url/v1 (PID $($resident.Id))."
+                return
+            }
+            Write-Host "Waiting for $Profile (PID $($resident.Id)). Log: $log"
         }
-        if (!(Test-Path -LiteralPath $server -PathType Leaf)) { throw 'Run .\ds4-n1x.ps1 build first.' }
-        $shard = (Get-Item -LiteralPath $Model -ErrorAction Stop).FullName
-        $network = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties()
-        if ($network.GetActiveTcpListeners().Port -contains 8081) {
-            throw 'Port 8081 is in use.'
+        if (!$resident) {
+            if (Get-Process -Name ds4 -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe }) {
+                throw 'Wait for the active one-shot generation to finish before starting the resident server.'
+            }
+            if (!(Test-Path -LiteralPath $server -PathType Leaf)) { throw 'Run .\ds4-n1x.ps1 build first.' }
+            $shard = (Get-Item -LiteralPath $Model -ErrorAction Stop).FullName
+            $network = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties()
+            if ($network.GetActiveTcpListeners().Port -contains 8081) {
+                throw 'Port 8081 is in use.'
+            }
+            if (!$PSBoundParameters.ContainsKey('Context')) { $Context = 250000 }
+            $launch = @{
+                FilePath = $server
+                ArgumentList = @(('"{0}"' -f $shard), $Backend, $Context, 8081)
+                WindowStyle = 'Hidden'
+                RedirectStandardError = $log
+                RedirectStandardOutput = "$log.stdout"
+                PassThru = $true
+            }
+            if ($qwen) {
+                $launch.ArgumentList = @('--profile', $Profile, '-m', ('"{0}"' -f $shard), '--backend', $Backend, '--port', 8081)
+                if ($PSBoundParameters.ContainsKey('Context')) { $launch.ArgumentList += @('--ctx', $Context) }
+                if ($PSBoundParameters.ContainsKey('MaxSeqs')) { $launch.ArgumentList += @('--max-seqs', $MaxSeqs) }
+            } elseif ($PSBoundParameters.ContainsKey('MaxSeqs')) { $launch.ArgumentList += $MaxSeqs }
+            $process = Start-Process @launch
+            Write-Host "Loading the model (PID $($process.Id)). Log: $log"
+        } else {
+            $process = $resident
         }
-        if (!$PSBoundParameters.ContainsKey('Context')) { $Context = 250000 }
-        $launch = @{
-            FilePath = $server
-            ArgumentList = @(('"{0}"' -f $shard), $Backend, $Context, 8081)
-            WindowStyle = 'Hidden'
-            RedirectStandardError = $log
-            RedirectStandardOutput = "$log.stdout"
-            PassThru = $true
-        }
-        if ($PSBoundParameters.ContainsKey('MaxSeqs')) { $launch.ArgumentList += $MaxSeqs }
-        $process = Start-Process @launch
-        Write-Host "Loading the model (PID $($process.Id)). Log: $log"
         $deadline = (Get-Date).AddMinutes(5)
         while (!$process.HasExited -and (Get-Date) -lt $deadline) {
             try {
-                if ((Invoke-RestMethod "$url/health" -TimeoutSec 2).status -eq 'ok') {
+                if (Test-ProfileReady) {
                     Write-Host "Ready: $url/v1"
                     return
                 }
@@ -123,21 +225,37 @@ if ($Action -eq 'run' -and [string]::IsNullOrWhiteSpace($Prompt)) {
     throw 'Supply a prompt, for example: .\ds4-n1x.ps1 run "What is two plus two?"'
 }
 if (Get-ResidentServer) {
+    if (!(Test-ProfileReady)) { throw "Profile $Profile is not ready on $url." }
     if ($PSBoundParameters.ContainsKey('Model') -or $PSBoundParameters.ContainsKey('Backend') -or
         $PSBoundParameters.ContainsKey('Context')) { throw 'Choose the model, backend and context when starting the server.' }
+    if ($qwen -and $Action -eq 'test') {
+        $payload = @{model=$modelId; messages=@(@{role='user';content='What is two plus two? Reply with just the digit.'});
+            temperature=0; max_tokens=12; chat_template_kwargs=@{enable_thinking=$false}} | ConvertTo-Json -Depth 5
+        $reply = Invoke-RestMethod "$url/v1/chat/completions" -Method Post -Body $payload -ContentType 'application/json' -TimeoutSec 1200
+        if ($reply.choices[0].message.content.Trim() -ne '4') { throw "Unexpected smoke response: $($reply.choices[0].message.content)" }
+        'qwen38fn-best chat smoke passed.'
+        return
+    }
     if ($Action -eq 'test') {
         & python "$PSScriptRoot/native/windows/smoke-http.py"
         exit $LASTEXITCODE
     }
     $request = @{
-        model = 'DeepSeek-V4.1-Flash-1017-unsloth-UD-IQ2_XXS'
+        model = $modelId
         messages = @(@{role = 'user'; content = $Prompt})
         max_tokens = $MaxTokens
         temperature = 0
-    } | ConvertTo-Json -Depth 4 -Compress
+    }
+    if ($qwen) { $request.chat_template_kwargs = @{enable_thinking=$false} }
+    $request = $request | ConvertTo-Json -Depth 4 -Compress
     $answer = Invoke-RestMethod "$url/v1/chat/completions" -Method Post -Body $request -ContentType 'application/json; charset=utf-8' -TimeoutSec 3600
     $answer.choices[0].message.content
     return
+}
+if ($qwen) {
+    $promptText = if ($Action -eq 'test') { 'What is two plus two? Reply with just the digit.' } else { $Prompt }
+    & $exe --profile $Profile -m $Model --backend $Backend --ctx $Context --nothink --temp 0 -n $MaxTokens -p $promptText
+    exit $LASTEXITCODE
 }
 if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Run .\ds4-n1x.ps1 build first.' }
 if (!(Test-Path -LiteralPath $Model -PathType Leaf)) { throw "First shard missing: $Model" }

@@ -17,6 +17,7 @@ pub mod chat_template;
 mod dots3_mtp;
 mod engram;
 mod file_at;
+pub mod launch_profile;
 mod gemma4_vq;
 mod gguf;
 mod glm_mtp;

@@ -1,7 +1,15 @@
 {
+  "model": "ds4-drm-rs/qwen/qwen38fn-best",
   "providers": {
     "ds4-drm-rs": {
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "http://127.0.0.1:8081/v1" },
       "models": {
+        "qwen/qwen38fn-best": {
+          "name": "Qwen3.8 Flash Next (native N1X)",
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+          "limit": { "context": 262144, "output": 8192 }
+        },
         "DeepSeek-V4.1-Flash-1017-unsloth-UD-IQ2_XXS": {
           "limit": { "context": 250000, "output": 4096 }
         }

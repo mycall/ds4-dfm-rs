@@ -535,51 +535,51 @@ fn check_layout(m: &Manifest, fp8: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// A V2 manifest in the official layout, as `serde_json::Value`.
+pub(crate) fn fp8_manifest() -> serde_json::Value {
+    let payload = FP8_ROWS_PER_PART * u64::from(FP8_STRIDE);
+    let aligned = payload.next_multiple_of(PAGE);
+    let name = |f: usize| format!("ple-fp8-0000{}-of-00004.bin", f + 1);
+    let parts: Vec<_> = (0..PARTS)
+        .map(|i| {
+            serde_json::json!({
+                "logical_part": i, "physical_file_index": i / 32, "physical_file": name(i / 32),
+                "global_row_start": i as u64 * FP8_ROWS_PER_PART, "rows": FP8_ROWS_PER_PART,
+                "file_offset": (i % 32) as u64 * aligned, "payload_bytes": payload,
+                "row_stride_bytes": FP8_STRIDE, "embedding_row_dimension": 160
+            })
+        })
+        .collect();
+    let files: Vec<_> = (0..FILES)
+        .map(|i| serde_json::json!({"index": i, "path": name(i), "file_bytes": 32 * aligned, "payload_bytes": 32 * payload}))
+        .collect();
+    let mut offsets = Vec::new();
+    let mut next = 0;
+    for size in FP8_HEAD_VOCAB {
+        offsets.push(next);
+        next += size;
+    }
+    serde_json::json!({
+        "format_version": 2, "artifact_variant": "PLE-FP8", "byte_order": "little",
+        "storage": STORAGE, "storage_dtype": "FP8_E4M3FN", "alignment_bytes": 4096,
+        "row_stride_bytes": 160, "embedding_row_dimension": 160, "ngram_size": 3,
+        "heads_per_ngram": 8, "number_of_ngram_heads": 16, "number_of_ple_layers": 1,
+        "logical_shard_count": 128, "physical_file_count": 4,
+        "usable_vocabulary_rows": USABLE_ROWS, "padded_vocabulary_rows": PADDED_ROWS,
+        "total_payload_bytes": PADDED_ROWS * 160, "total_file_bytes_including_alignment": FP8_FILE_BYTES,
+        "layer_multipliers": FP8_MULTIPLIERS, "per_head_vocabulary_sizes": FP8_HEAD_VOCAB,
+        "per_head_offsets": offsets, "logical_parts": parts, "physical_files": files,
+        "hash_reference": {"implementation_sha256": HASH_IMPLEMENTATION_SHA256},
+        "quantization": {"format": "E4M3FN", "scheme": "per_tensor", "scale_is_inverse": false,
+            "scale": {"dtype": "BF16", "path": "ple-fp8-weight-scale.bf16.bin", "file_bytes": 2,
+                      "shape": [1], "bits_hex": "0x3951"}},
+        "physical_paths_relative_to": PATHS_RELATIVE_TO
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A V2 manifest in the official layout, as `serde_json::Value`.
-    fn fp8_manifest() -> serde_json::Value {
-        let payload = FP8_ROWS_PER_PART * u64::from(FP8_STRIDE);
-        let aligned = payload.next_multiple_of(PAGE);
-        let name = |f: usize| format!("ple-fp8-0000{}-of-00004.bin", f + 1);
-        let parts: Vec<_> = (0..PARTS)
-            .map(|i| {
-                serde_json::json!({
-                    "logical_part": i, "physical_file_index": i / 32, "physical_file": name(i / 32),
-                    "global_row_start": i as u64 * FP8_ROWS_PER_PART, "rows": FP8_ROWS_PER_PART,
-                    "file_offset": (i % 32) as u64 * aligned, "payload_bytes": payload,
-                    "row_stride_bytes": FP8_STRIDE, "embedding_row_dimension": 160, "sha256": "x"
-                })
-            })
-            .collect();
-        let files: Vec<_> = (0..FILES)
-            .map(|i| serde_json::json!({"index": i, "path": name(i), "file_bytes": 32 * aligned, "payload_bytes": 32 * payload}))
-            .collect();
-        let mut offsets = Vec::new();
-        let mut next = 0;
-        for size in FP8_HEAD_VOCAB {
-            offsets.push(next);
-            next += size;
-        }
-        serde_json::json!({
-            "format_version": 2, "artifact_variant": "PLE-FP8", "byte_order": "little",
-            "storage": STORAGE, "storage_dtype": "FP8_E4M3FN", "alignment_bytes": 4096,
-            "row_stride_bytes": 160, "embedding_row_dimension": 160, "ngram_size": 3,
-            "heads_per_ngram": 8, "number_of_ngram_heads": 16, "number_of_ple_layers": 1,
-            "logical_shard_count": 128, "physical_file_count": 4,
-            "usable_vocabulary_rows": USABLE_ROWS, "padded_vocabulary_rows": PADDED_ROWS,
-            "total_payload_bytes": PADDED_ROWS * 160, "total_file_bytes_including_alignment": FP8_FILE_BYTES,
-            "layer_multipliers": FP8_MULTIPLIERS, "per_head_vocabulary_sizes": FP8_HEAD_VOCAB,
-            "per_head_offsets": offsets, "logical_parts": parts, "physical_files": files,
-            "hash_reference": {"implementation_sha256": HASH_IMPLEMENTATION_SHA256, "implementation": "x"},
-            "quantization": {"format": "E4M3FN", "scheme": "per_tensor", "scale_is_inverse": false,
-                "scale": {"dtype": "BF16", "path": "ple-fp8-weight-scale.bf16.bin", "file_bytes": 2,
-                          "shape": [1], "bits_hex": "0x3951"}},
-            "physical_paths_relative_to": PATHS_RELATIVE_TO, "unknown_key": {"nested": [1, 2]}
-        })
-    }
 
     fn checked(value: &serde_json::Value) -> Result<(), String> {
         let text = serde_json::to_vec(value).unwrap();
