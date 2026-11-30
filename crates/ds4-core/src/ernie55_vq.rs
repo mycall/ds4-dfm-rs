@@ -6,6 +6,7 @@ pub(crate) use layout::layouts;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::Mutex;
 use std::time::SystemTime;
 
@@ -177,9 +178,12 @@ pub(crate) fn part_layout(g: &GgufFile, tensors: &mut [TensorInfo], data_pos: u6
 
 // Only verified, unchanged part files skip their SHA pass on a second open in
 // the same process. In particular enabling the drafter still hashes its parts.
+#[cfg(unix)]
 type Stamp = (PathBuf, u64, SystemTime, i64, i64, u64);
+#[cfg(unix)]
 static VERIFIED: Mutex<Vec<Stamp>> = Mutex::new(Vec::new());
 
+#[cfg(unix)]
 fn stamp(path: &Path) -> Result<Stamp> {
     use std::os::unix::fs::MetadataExt;
     let m = path.metadata().map_err(GgufError::Io)?;
@@ -193,11 +197,19 @@ fn stamp(path: &Path) -> Result<Stamp> {
     ))
 }
 
+// Without the Unix change stamp, verify the mapped bytes on every open.
+#[cfg(not(unix))]
+fn stamp(path: &Path) -> Result<(SystemTime, u64)> {
+    let m = path.metadata().map_err(GgufError::Io)?;
+    Ok((m.modified().map_err(GgufError::Io)?, m.len()))
+}
+
 fn verify(path: &Path, part: &Part, g: &GgufFile) -> Result<()> {
     let before = stamp(path)?;
     if before.1 != part.bytes || g.as_bytes().len() as u64 != part.bytes {
         return Err(fail(format!("incomplete {}", part.file)));
     }
+    #[cfg(unix)]
     if VERIFIED
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -214,9 +226,12 @@ fn verify(path: &Path, part: &Part, g: &GgufFile) -> Result<()> {
     if stamp(path)? != before {
         return Err(fail(format!("changed during verification {}", part.file)));
     }
-    let mut cache = VERIFIED.lock().unwrap_or_else(|p| p.into_inner());
-    cache.retain(|s| s.0 != path);
-    cache.push(before);
+    #[cfg(unix)]
+    {
+        let mut cache = VERIFIED.lock().unwrap_or_else(|p| p.into_inner());
+        cache.retain(|s| s.0 != path);
+        cache.push(before);
+    }
     Ok(())
 }
 

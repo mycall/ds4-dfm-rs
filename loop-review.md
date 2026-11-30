@@ -25,7 +25,7 @@ For a local audit, the original workspace has `scratch/n1x-loop-review/extended/
 | Natural completion | Item ID, cap, correctness, stop reason, output tokens, time to first token, total wall time | Fraction of **all** items correct by deadline, total accuracy, paired wins/losses, and cap hits. Include timeouts in the denominator. |
 | Fixed token sequence | Prefill and decode times at identical token IDs and context lengths, absolute tok/s and repeat ranges | Estimate the engine cost without variation from different output lengths or continuations. |
 
-**Decision.** Confirm the pilot produces comparable rows for both arms. Use fresh repeats to estimate timing variation and paired uncertainty over items for quality. If plausible outcomes include both a useful gain and a meaningful loss, report the result as inconclusive and identify which additional pairs would resolve it. [Measurement playbook](docs/prefill-decode-optimization-playbook.md)
+**Decision.** Confirm the pilot produces comparable rows for both arms. Use fresh repeats to estimate timing variation and paired uncertainty over items for quality. If plausible outcomes include both a useful gain and a meaningful loss, report the result as inconclusive and identify which additional pairs would resolve it. [Measurement playbook](docs/playbooks/optimization.md)
 
 ## 2. Test LoopCD at the exit and whether it saves a pass
 
@@ -71,7 +71,7 @@ For a local audit, the original workspace has `scratch/n1x-loop-review/extended/
 
 **Method.** Fix target weights, loop depth, and exit. Compare plain decode with a compatible drafter on the same tasks. Record proposed and accepted tokens, draft and verification time, and delivered tok/s. If low acceptance explains a material loss, calibrate the draft head on looped outputs and compare at the same draft depth.
 
-**Decision.** Check the target sampling contract with greedy and sampled requests. Judge the drafter by whole-request time at the selected target quality. [Speculative sampling contract](docs/speculative-sampling.md) · [Qwen calibration](https://blog.tiltastech.com/projects/looped-qwen38-recurrent-depth/)
+**Decision.** Check the target sampling contract with greedy and sampled requests. Judge the drafter by whole-request time at the selected target quality. [Speculative sampling contract](docs/serving/speculative-sampling.md) · [Qwen calibration](https://blog.tiltastech.com/projects/looped-qwen38-recurrent-depth/)
 
 ## 7. Compare precision and depth for a deployment choice
 
