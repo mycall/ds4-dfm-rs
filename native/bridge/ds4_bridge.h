@@ -16,7 +16,7 @@ extern "C" {
  *
  * Freeze: do not add new ds4_bridge_* except create / load / session /
  * prefill / decode / KV / destroy.  Existing extras stay; do not mass-delete.
- * Policy: docs/rust-migration/FFI_CONTRACT.md */
+ * Policy: docs/architecture/ffi-contract.md */
 
 /* Single-row Varloop projection backend. Upload copies the source bytes.
  * Each synchronous mv writes exactly rows FP32 values. */
