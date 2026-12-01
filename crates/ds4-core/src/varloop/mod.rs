@@ -155,7 +155,7 @@ struct History {
     conv: [VecDeque<Row>; 4],
 }
 
-/// Incremental single-sequence text forward pass. Open a new session to change depth.
+/// Incremental single-sequence text forward pass.
 pub struct Session {
     bank: Bank,
     shape: Shape,
@@ -167,6 +167,7 @@ pub struct Session {
     out_norm: Row,
     state: Vec<History>,
     position: usize,
+    active_passes: usize,
 }
 
 impl Session {
@@ -184,6 +185,7 @@ impl Session {
             .map(|i| Layer::load(&mut bank, &s, i))
             .collect::<Result<_>>()?;
         let visits = s.layers + (s.passes - 1) * (s.end - s.start);
+        let active_passes = s.passes;
         Ok(Self {
             bank,
             shape: s,
@@ -195,7 +197,17 @@ impl Session {
             out_norm,
             state: (0..visits).map(|_| History::default()).collect(),
             position: 0,
+            active_passes,
         })
+    }
+
+    /// Lower depth without creating gaps in any history the session still reads.
+    pub fn lower_passes(&mut self, passes: usize) -> Result<()> {
+        if passes == 0 || passes > self.active_passes {
+            return Err("session depth must stay positive and cannot increase".into());
+        }
+        self.active_passes = passes;
+        Ok(())
     }
 
     /// Append one token. Only project the vocabulary when the caller needs logits.
@@ -209,28 +221,28 @@ impl Session {
         let mut blocks = vec![];
         let mut visit = 0;
         // Physical weights repeat. Temporal state follows execution order and persists across tokens.
-        let mut layer = |i: usize, cur: Row, blocks: &mut Vec<Row>, previous: &[Row]| {
-            let value = self.layers[i].forward(
-                &self.bank,
-                s,
-                i,
-                self.position,
-                cur,
-                blocks,
-                previous,
-                &mut self.state[visit],
-            );
-            visit += 1;
-            value
-        };
+        let mut layer =
+            |visit: usize, i: usize, cur: Row, blocks: &mut Vec<Row>, previous: &[Row]| {
+                self.layers[i].forward(
+                    &self.bank,
+                    s,
+                    i,
+                    self.position,
+                    cur,
+                    blocks,
+                    previous,
+                    &mut self.state[visit],
+                )
+            };
         let run = || -> Result<_> {
             for i in 0..s.start {
-                cur = layer(i, cur, &mut blocks, &[])?;
+                cur = layer(visit, i, cur, &mut blocks, &[])?;
+                visit += 1;
             }
             let prelude = cur.clone();
             let saved = blocks.clone();
             let mut prior = Vec::new();
-            for pass in 0..s.passes {
+            for pass in 0..self.active_passes {
                 if pass > 0 {
                     // The first core block's input is the prelude itself. The bank contains
                     // the remaining block inputs and the last core output from the previous pass.
@@ -240,11 +252,15 @@ impl Session {
                     blocks.clone_from(&saved);
                 }
                 for i in s.start..s.end {
-                    cur = layer(i, cur, &mut blocks, &prior)?;
+                    cur = layer(visit, i, cur, &mut blocks, &prior)?;
+                    visit += 1;
                 }
             }
+            // Keep the coda's histories at the slots reserved at session open.
+            visit = s.end + (s.passes - 1) * (s.end - s.start);
             for i in s.end..s.layers {
-                cur = layer(i, cur, &mut blocks, &[])?;
+                cur = layer(visit, i, cur, &mut blocks, &[])?;
+                visit += 1;
             }
             if !logits {
                 return Ok(None);

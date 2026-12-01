@@ -4,13 +4,28 @@
 #include <stdint.h>
 #include <new>
 #include "../native/bridge/ds4_bridge.h"
+#ifdef _WIN32
+#include "../native/windows/working_set.hpp"
+#endif
 
 struct ds4_varloop_device {
     float *x = nullptr, *out = nullptr;
     size_t nx = 0, no = 0;
+#ifdef _WIN32
+    n1x_working_set working_set;
+#endif
 };
 
-extern "C" ds4_varloop_device *ds4_bridge_varloop_device() { return new (std::nothrow) ds4_varloop_device; }
+extern "C" ds4_varloop_device *ds4_bridge_varloop_device() {
+    auto *device = new (std::nothrow) ds4_varloop_device;
+#ifdef _WIN32
+    if (device && !device->working_set.apply("VarLoop")) {
+        delete device;
+        return nullptr;
+    }
+#endif
+    return device;
+}
 extern "C" void ds4_bridge_varloop_close(ds4_varloop_device *d) {
     if (d) {
         cudaFree(d->x);

@@ -79,6 +79,7 @@ pub mod v41_media;
 mod v41_run;
 mod validate;
 pub mod varloop;
+pub mod qwen_recurrence;
 mod vit_image;
 mod vq;
 mod zchain;

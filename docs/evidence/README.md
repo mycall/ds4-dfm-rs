@@ -54,6 +54,7 @@ and [model contracts](../models/README.md) for the artifact and serving defaults
 
 ## Experiments
 
+- [DeepSeek and Qwen layer replay and LoopCD on Windows ARM64 N1X, November 30](experiments/n1x-layer-loop-2026-11-30.md)
 - [DeepSeek V4.1 source inventory](experiments/deepseek41-port-inventory.md), [DSML port inventory](experiments/ds41-dsml-port-inventory.md) and [conformance report](experiments/ds41-dsml-conformance.md)
 - [Post-generation checkpoint investigation](experiments/ds41-post-decode-checkpoint.md)
 - [Qwen image input specification and gates](experiments/qwen38-image-input-spec.md)

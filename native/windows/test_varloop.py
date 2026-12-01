@@ -256,6 +256,17 @@ def main():
                 capture_output=True,
             )
         assert (root / "text0").read_bytes() == (root / "text1").read_bytes()
+        adaptive = [exe, "-m", str(template), "--backend", "cpu", "--tokens", "1,2,3",
+                    "--passes", "4", "-n", "6"]
+        fixed = subprocess.run(adaptive, check=True, capture_output=True, text=True)
+        unchanged = subprocess.run([*adaptive, "--adaptive-margin", "1e30"],
+                                   check=True, capture_output=True, text=True)
+        assert unchanged.stdout == fixed.stdout
+        assert "decode passes [4, 4, 4, 4, 4]" in unchanged.stderr
+        lowered = subprocess.run([*adaptive, "--adaptive-margin", "0"],
+                                 check=True, capture_output=True, text=True)
+        assert "decode passes [2, 2, 2, 2, 2]" in lowered.stderr
+        assert lowered.stdout.split(",")[0] == fixed.stdout.split(",")[0]
         for inputs in (
             ["--tokens", "64"],
             ["--tokens", "1", "--passes", "0"],

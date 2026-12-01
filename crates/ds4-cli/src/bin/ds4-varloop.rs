@@ -9,7 +9,7 @@ use std::{
 };
 
 const HELP: &str = concat!("ds4-varloop -m MODEL.gguf (--tokens 1,2,3 | -p TEXT) [--passes 1..5] ",
-    "[-n COUNT] [--backend cpu|cuda] [--dump-logits FILE] [--timings]\n",
+    "[-n COUNT] [--backend cpu|cuda] [--dump-logits FILE] [--timings] [--adaptive-margin FLOAT]\n",
     "-p takes raw completion text. --dump-logits writes little-endian FP32 logits after each input token.");
 
 fn run() -> Result<(), String> {
@@ -19,6 +19,7 @@ fn run() -> Result<(), String> {
     let mut count = 1usize;
     let mut cuda = cfg!(feature = "varloop-cuda");
     let mut timings = false;
+    let mut adaptive_margin = None;
     while let Some(arg) = it.next() {
         if arg == "--help" || arg == "-h" {
             println!("{HELP}");
@@ -43,6 +44,13 @@ fn run() -> Result<(), String> {
                 )
             }
             "--passes" => passes = Some(v.parse().map_err(|_| "invalid pass count")?),
+            "--adaptive-margin" => {
+                let margin: f32 = v.parse().map_err(|_| "invalid adaptive margin")?;
+                if !margin.is_finite() || margin < 0.0 {
+                    return Err("adaptive margin must be finite and nonnegative".into());
+                }
+                adaptive_margin = Some(margin);
+            }
             "-n" => count = v.parse().map_err(|_| "invalid generation length")?,
             "--backend" => {
                 cuda = match v.as_str() {
@@ -73,6 +81,9 @@ fn run() -> Result<(), String> {
     if tokens.is_empty() {
         return Err("empty token sequence".into());
     }
+    if adaptive_margin.is_some() && passes != Some(4) {
+        return Err("adaptive margin requires --passes 4".into());
+    }
     let mut model = Session::open(&path, passes, cuda)?;
     // Refuse to truncate the mapped model or a previously saved run.
     let mut writer = dump
@@ -95,6 +106,8 @@ fn run() -> Result<(), String> {
     let mut out = std::io::stdout().lock();
     let decode_start = Instant::now();
     let mut decode_steps = 0;
+    let mut depth = passes.unwrap_or_default();
+    let mut decode_passes = Vec::new();
     for i in 0..count {
         let values = logits.take().unwrap();
         if !values.iter().all(|v| v.is_finite()) {
@@ -116,9 +129,27 @@ fn run() -> Result<(), String> {
             write!(out, "{}{best}", if i == 0 { "" } else { "," }).map_err(|e| e.to_string())?;
         }
         if i + 1 < count {
+            if let Some(margin) = adaptive_margin.filter(|_| depth == 4) {
+                let second = values
+                    .iter()
+                    .enumerate()
+                    .filter(|(id, _)| *id != best)
+                    .map(|(_, &value)| value)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                if values[best] - second >= margin {
+                    model.lower_passes(2)?;
+                    depth = 2;
+                }
+            }
             logits = model.step(best as u32, true)?;
             decode_steps += 1;
+            if adaptive_margin.is_some() {
+                decode_passes.push(depth);
+            }
         }
+    }
+    if adaptive_margin.is_some() {
+        eprintln!("prefill passes 4; decode passes {decode_passes:?}");
     }
     if timings {
         eprintln!(
