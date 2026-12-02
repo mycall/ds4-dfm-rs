@@ -10,6 +10,12 @@ On the six-task N1X smoke test, both stock models tied their best loop variant a
 
 The local reasoning tasks, including the newly generated short and long sets, are smoke tests for serving, scoring, and failure modes. Use standardized evaluations to rank candidates for reasoning quality.
 
+### Next evaluation round
+
+Stop extending individual answers to rank candidates. Freeze a representative set of MATH-500 and GPQA questions before each round, and run matched candidate pairs in batches capped at 20 minutes per benchmark. Use separate independent batches to expand coverage; aggregate paired outcomes across batches without treating retries or answer-order variants as new questions. Preserve cap hits as unresolved and report completed accuracy, correct answers within 120 seconds, output lengths, and latency separately. Report uncertainty and the number of independent items; do not rank on a handful of examples.
+
+Prioritize stock versus the trained two-visit adapter with LoopCD, with matched bare and trained-only controls where the time budget permits. Compare trained two and three visits on additional batches rather than inferring their quality from one item. Keep VarLoop as a separate model comparison. Requalify only failures that could materially change interpretation, using a prespecified retry budget; retain original results and avoid repeated cap increases on a single item.
+
 ### Candidates for standardized evaluation
 
 | Priority | Candidate | Matched comparison |
@@ -25,7 +31,7 @@ Five fresh Flash Next GPQA questions gave stock and plain replay the same four c
 
 The dense Qwen authors' paired 24K screen gives a reason to prioritize trained recurrence and compare exits at equal depth. On their 50-item GPQA gate, stock scored 86%, trained three-visit recurrence scored 68%, and LoopCD raised it to 80%. On AIME 2025 the same arms scored 73.3%, 86.7%, and 90%, respectively. These are author-reported results for the dense checkpoint. The GPQA loop averaged about 5.5K output tokens, so the local 1,536-token screen measures a different budget regime. [Paired dense Qwen scorecard](https://blog.tiltastech.com/projects/looped-qwen38-recurrent-depth/)
 
-The standalone VarLoop runner exposes a fixed pass count for the whole run. Local fixtures cover execution and parity at one, three, and five passes. Before ranking VarLoop, verify a compatible trained checkpoint and a runtime that can vary passes and report the realized count per token. Use the checkpoint default as the baseline and compare the adaptive policy with fixed depths that bracket its measured compute. [VarLoop CLI](crates/ds4-cli/src/bin/ds4-varloop.rs)
+The standalone VarLoop runner supports fixed depth and a margin-based adaptive experiment, with depth traces. Local fixtures cover fixed execution and parity at one, three, and five passes. The verified trained checkpoint defaults to three visits. The tested adaptive policy reduced decode visits but did not separate held-out prompts and added prefill cost. Fixed-depth and answer-order retries remain too small to rank quality; compare any revised policy with fixed depths at matched realized compute. [VarLoop CLI](crates/ds4-cli/src/bin/ds4-varloop.rs)
 
 For DeepSeek attention reuse, start with layers 19–22 if the investigation aims to remove repeated selector work. The 15–18 baseline already uses layer 14's selection on both visits. Test selector reuse first with fresh visit-specific values, then combine it with shared compressed global KV only if profiling shows that the latter materially contributes to the remaining cost. Use the same layer range for all controls so the result isolates reuse. [DeepSeek sparse attention evidence](docs/knowledge/attention/dsa.md)
 

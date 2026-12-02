@@ -256,9 +256,22 @@ def main():
                 capture_output=True,
             )
         assert (root / "text0").read_bytes() == (root / "text1").read_bytes()
+        all_rows = root / "all-rows"
+        last_row = root / "last-row"
+        probe = [exe, "-m", str(template), "--backend", "cpu", "--tokens", "1,2,3", "-n", "0"]
+        subprocess.run([*probe, "--dump-logits", str(all_rows)], check=True, capture_output=True)
+        subprocess.run([*probe, "--dump-last-logits", str(last_row)], check=True, capture_output=True)
+        assert len(all_rows.read_bytes()) == 3 * len(last_row.read_bytes())
+        assert all_rows.read_bytes()[-len(last_row.read_bytes()):] == last_row.read_bytes()
         adaptive = [exe, "-m", str(template), "--backend", "cpu", "--tokens", "1,2,3",
                     "--passes", "4", "-n", "6"]
         fixed = subprocess.run(adaptive, check=True, capture_output=True, text=True)
+        first_token = fixed.stdout.strip().split(",")[0]
+        stopped = subprocess.run([*adaptive, "--stop-token", first_token, "--timings"],
+                                 check=True, capture_output=True, text=True)
+        assert stopped.stdout.strip() == ""
+        assert f"stop token {first_token}" in stopped.stderr
+        assert "decode 0 steps" in stopped.stderr
         unchanged = subprocess.run([*adaptive, "--adaptive-margin", "1e30"],
                                    check=True, capture_output=True, text=True)
         assert unchanged.stdout == fixed.stdout

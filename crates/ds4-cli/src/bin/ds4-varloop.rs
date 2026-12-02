@@ -8,9 +8,12 @@ use std::{
     time::Instant,
 };
 
-const HELP: &str = concat!("ds4-varloop -m MODEL.gguf (--tokens 1,2,3 | -p TEXT) [--passes 1..5] ",
-    "[-n COUNT] [--backend cpu|cuda] [--dump-logits FILE] [--timings] [--adaptive-margin FLOAT]\n",
-    "-p takes raw completion text. --dump-logits writes little-endian FP32 logits after each input token.");
+const HELP: &str = concat!(
+    "ds4-varloop -m MODEL.gguf (--tokens 1,2,3 | -p TEXT) [--passes 1..5] ",
+    "[-n COUNT] [--backend cpu|cuda] [--dump-logits FILE | --dump-last-logits FILE] ",
+    "[--timings] [--adaptive-margin FLOAT] [--stop-token ID]\n",
+    "-p takes raw completion text. Logit dumps use little-endian FP32."
+);
 
 fn run() -> Result<(), String> {
     let mut it = env::args().skip(1);
@@ -20,6 +23,8 @@ fn run() -> Result<(), String> {
     let mut cuda = cfg!(feature = "varloop-cuda");
     let mut timings = false;
     let mut adaptive_margin = None;
+    let mut stop_token = None;
+    let mut dump_all = false;
     while let Some(arg) = it.next() {
         if arg == "--help" || arg == "-h" {
             println!("{HELP}");
@@ -44,6 +49,9 @@ fn run() -> Result<(), String> {
                 )
             }
             "--passes" => passes = Some(v.parse().map_err(|_| "invalid pass count")?),
+            "--stop-token" => {
+                stop_token = Some(v.parse::<usize>().map_err(|_| "invalid stop token")?)
+            }
             "--adaptive-margin" => {
                 let margin: f32 = v.parse().map_err(|_| "invalid adaptive margin")?;
                 if !margin.is_finite() || margin < 0.0 {
@@ -59,7 +67,13 @@ fn run() -> Result<(), String> {
                     _ => return Err("expected cpu or cuda".into()),
                 }
             }
-            "--dump-logits" => dump = Some(PathBuf::from(v)),
+            "--dump-logits" | "--dump-last-logits" => {
+                if dump.is_some() {
+                    return Err("choose one logit dump".into());
+                }
+                dump_all = arg == "--dump-logits";
+                dump = Some(PathBuf::from(v));
+            }
             _ => return Err(format!("unknown option {arg}")),
         }
     }
@@ -93,10 +107,12 @@ fn run() -> Result<(), String> {
     let mut logits = None;
     let start = Instant::now();
     for (i, &t) in tokens.iter().enumerate() {
-        logits = model.step(t, writer.is_some() || i + 1 == tokens.len())?;
+        logits = model.step(t, (writer.is_some() && dump_all) || i + 1 == tokens.len())?;
         if let Some(out) = &mut writer {
-            for z in logits.as_ref().unwrap() {
-                out.write_all(&z.to_le_bytes()).map_err(|e| e.to_string())?;
+            if let Some(row) = &logits {
+                for z in row {
+                    out.write_all(&z.to_le_bytes()).map_err(|e| e.to_string())?;
+                }
             }
         }
     }
@@ -119,6 +135,10 @@ fn run() -> Result<(), String> {
             .reduce(|a, b| if b.1 > a.1 { b } else { a })
             .unwrap()
             .0;
+        if stop_token == Some(best) {
+            eprintln!("stop token {best}");
+            break;
+        }
         if let Some(v) = &vocab {
             if v.is_stop(best as i32) {
                 break;
