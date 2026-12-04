@@ -18,6 +18,8 @@ The model-free 19–22 replay check identifies logical layers 24–27 as consume
 
 An isolated N1X prototype reused first-visit positions and candidate blocks, with compression and attention values still computed per visit. The initial 4K prefill gain did not reproduce when the concurrent checkpoint download was paused. Prefill was slightly slower with reuse at 7K. Both arms passed the tested cache-continuation checks and matched on the four RULER cases. The GPQA screen recorded one fewer correct answer with reuse under the output cap. Keep this policy experimental. [Selector timing and quality evidence](../../evidence/experiments/n1x-layer-loop-2026-11-30.md#selector-reuse)
 
+Xing’s 64 FP8 index heads rank every causal key including the current position. It has no reserved recent band or attention sinks. Its 32-real-query layer-zero replay at 64K reproduced all 65,536 selected IDs with the shared score kernel. [Xing score and selection](../../evidence/campaigns/2026-12/xing41-gb10.md#sparse-mla-and-index-scoring)
+
 ## Numerical constraints and performance bound
 
 FP8 scoring reached 168 TFLOP/s, about 78% of this host's measured-clock FP8 peak. Compare the resulting model at lengths where sparse scoring runs. At 32K/64K, FP8 scoring moved paired absolute NLL by 0.080/0.152 vs 0.131/0.166 for the accepted projection switch. Independently compare ordered IDs with a CPU selector on ties, padding and masked candidates when changing only scheduling. [Controls and shared K=512/2048 checks](../../evidence/campaigns/2026-11/ernie55-optimization-2026-11-30-r2.md)
@@ -25,3 +27,9 @@ FP8 scoring reached 168 TFLOP/s, about 78% of this host's measured-clock FP8 pea
 ## Implementation and evidence
 
 [Scoring and attention](../../../cuda/ernie55_attn.cuh) · [Attention fixture](../../../tests/test_ernie55_attention.cu) · [GLM scoring fixture](../../../tests/test_glm_vq_index.cu) · [CPU comparison for ordered top-k](../../../tests/test_axk2_topk.cu) · [Consumer of selected latents](mla.md)
+
+For Xing’s 64 index heads and top-2,048 keys, compare the complete shortlist and exact rescore with the full FP8 selector at each live candidate count. The 4,096-key FP4 shortlist took 2.38 ms more per layer at 16K and 2.12 ms less at 64K. Over 512 real queries at 64K it retained 98.72% of selected FP8 keys. [Crossover and teacher receipts](../../evidence/campaigns/2026-12/xing41-optimization.md#index-score-and-selection-crossover)
+
+A four-query tile rounds its largest causal prefix up to 16 keys for each participating warp. Count the one-query, 4,096-slot E4M3 rescore separately. In Xing’s 64K append the NVFP4 scoring pass took 280.56 ms per 2,048 new queries. An isolated 48-query tile reached 81.40% load/store-pipe utilization and 44.26% tensor-pipe utilization. [Xing arithmetic and counters](../../evidence/campaigns/2026-12/xing41-optimization.md#sparse-mla-and-index-work-at-64k)
+
+At 45,056 keys on Xing, an NVFP4 screen followed by exact FP8 rescoring of 4,096 candidates recovered 14–19 ms per 2,048 newly appended rows at 64K. [GB10 measurements](../../evidence/campaigns/2026-12/xing41-optimization.md#release-prefill-paths)
